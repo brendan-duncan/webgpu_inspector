@@ -114,6 +114,10 @@ export function getStacktrace() {
 export class StacktraceCache {
   constructor() {
     this._cache = [];
+    // stacktrace -> index in _cache. Every object the panel adds goes through
+    // _setStacktrace, and an indexOf over every distinct stacktrace seen so far
+    // made that linear in the number of call sites.
+    this._ids = new Map();
   }
 
   _getStacktrace(id) {
@@ -124,12 +128,14 @@ export class StacktraceCache {
     if (!stacktrace) {
       return -1;
     }
-    const id = this._cache.indexOf(stacktrace);
-    if (id !== -1) {
+    let id = this._ids.get(stacktrace);
+    if (id !== undefined) {
       return id;
     }
+    id = this._cache.length;
     this._cache.push(stacktrace);
-    return this._cache.length - 1;
+    this._ids.set(stacktrace, id);
+    return id;
   }
 
   static getStacktrace(id) {

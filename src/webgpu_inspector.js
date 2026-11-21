@@ -9,6 +9,7 @@ import { LocalCaptureStore } from "./utils/local_capture.js";
 import { encodeCaptureBinaryParts } from "./utils/capture_binary.js";
 import { BridgeClient } from "./utils/bridge_client.js";
 import { ContextIdStride, contextOfId, allocateContextIndex, resolveWorkerScriptUrl, buildWorkerWrapperSource, cspBlocksBlobWorkers } from "./utils/worker_context.js";
+import { duplicateArray, duplicateObject, stringifyDescriptor } from "./utils/descriptor_json.js";
 
 export let webgpuInspector = null;
 
@@ -63,14 +64,17 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
   // (or heavy object churn) hundreds or thousands of these fire, each otherwise paying a full
   // CustomEvent clone + two JSON serializations + two IPC hops. They are coalesced into a single
   // batched message (see _postMessage / _flushPendingMessages) that MessagePort unwraps on receive.
-  // Only page→panel notifications the panel consumes purely as state updates belong here — anything
-  // the page itself acts on (DeltaTime, capture/buffer/texture payloads) must stay unbatched.
+  // Only page→panel notifications the panel consumes purely as state updates belong here — capture/
+  // buffer/texture payloads must stay unbatched. DeltaTime is sent every frame; batching it lets it
+  // ride along with that frame's object notifications instead of forcing them out as a separate
+  // message. A page consuming a worker's DeltaTime (eventCallback) unwraps the batch itself.
   const _batchableActions = new Set([
     Actions.AddObject,
     Actions.DeleteObject,
     Actions.DeleteObjects,
     Actions.ObjectSetLabel,
-    Actions.ResolveAsyncObject
+    Actions.ResolveAsyncObject,
+    Actions.DeltaTime
   ]);
   // Default cap on captured texture pixel data, per texture (bytes). Full-res
   // render targets are large, so the programmatic/bridge capture path skips
@@ -161,6 +165,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       this._mappedBufferCount = 0;
       this._captureData = null;
       this._frameRate = new RollingAverage(60);
+      // Frame times reported by worker contexts, per source; see _updateFrameRate.
+      this._workerFrameRates = new Map();
       // Skipped-frame detection. The display refresh interval is estimated as a low
       // percentile of a sliding window of recent frame deltas (robust to VRR / outlier
       // frames), recomputed every _refreshRecalcInterval frames.
@@ -213,6 +219,18 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // eagerly whenever a non-batchable message is posted (to preserve global send order).
       this._pendingMessages = [];
       this._messageFlushScheduled = false;
+
+      // Whether a DevTools panel is listening (reported by the extension's background
+      // through the content script, see PanelActions.PanelConnection). Assumed true
+      // until told otherwise, so nothing is lost before the first report and paths
+      // with no extension (manual injection, the plugin's CDP injection) are
+      // unaffected. While false, and with no local capture or bridge to feed, messages
+      // are not built at all: the background would only drop them.
+      this._panelConnected = true;
+      // Bumped each time a panel (re)connects. A new panel starts with an empty object
+      // list, so per-context caches of what was already reported (the canvas texture's
+      // descriptor, see _recordCommand) compare against it and report again.
+      this._panelEpoch = 0;
 
       // Local-capture mode (manual injection): when `initialize()` is called,
       // the same messages that would have gone to the devtools panel are also
@@ -361,6 +379,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       this._gpuWrapper.recordObjectStacktraces = this._recordObjectStacktraces;
       this._gpuWrapper.onPromise.addListener(this._onAsyncPromise, this);
       this._gpuWrapper.onPromiseResolve.addListener(this._onAsyncResolve, this);
+      this._gpuWrapper.onPromiseReject.addListener(this._onAsyncReject, this);
+      // The wrapper's command fast path keys off this; see the _captureFrameRequest setter.
+      this._gpuWrapper.captureActive = this._captureFrameRequest;
       // Direct callbacks, not Signal listeners: these run on every WebGPU call.
       this._gpuWrapper.onPreCall = this._preMethodCall.bind(this);
       this._gpuWrapper.onPostCall = this._postMethodCall.bind(this);
@@ -534,8 +555,26 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         if (message.action === Actions.DeltaTime) {
           // Update framerate display. This message comes from worker threads.
           if (message.__webgpuInspectorWorker) {
-            self._updateFrameRate(message.deltaTime, message.skipped);
+            self._updateFrameRate(message.deltaTime, message.skipped, message);
           }
+        } else if (message.action === Actions.MessageBatch) {
+          // DeltaTime is batched with the other notifications (see _batchableActions),
+          // so a worker's frame times can arrive inside a batch.
+          if (message.__webgpuInspectorWorker) {
+            const batch = message.__webgpuInspectorBatch;
+            if (Array.isArray(batch)) {
+              for (const sub of batch) {
+                if (sub?.action === Actions.DeltaTime) {
+                  self._updateFrameRate(sub.deltaTime, sub.skipped, message);
+                }
+              }
+            }
+          }
+        } else if (message.action === PanelActions.PanelConnection) {
+          // The background reports whether a DevTools panel is listening for this tab.
+          // The panel connects and disconnects with DevTools itself (the inspector is
+          // started from the panel, so it is normally connected from the first frame).
+          self._setPanelConnected(!!message.connected);
         } else if (message.action === PanelActions.RequestTexture) {
           // The devtools panel is requesting the data for a texture.
           const textureId = message.id;
@@ -554,24 +593,31 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         } else if (message.action === PanelActions.FramePause) {
           self._setFramePause(message.mode, message.frames ?? 1);
         } else if (message.action === PanelActions.Capture) {
+          let data = message.data;
+          try {
+            data = typeof data === "string" ? JSON.parse(data) : data;
+          } catch (e) {
+            data = null;
+          }
           // A capture of a paused page records the frames it steps through.
           if (self._framePaused) {
-            let data = message.data;
-            try {
-              data = typeof data === "string" ? JSON.parse(data) : data;
-            } catch (e) {
-              data = null;
-            }
             if ((data?.frame ?? -1) < 0) {
               self._setFramePause("step", data?.captureFrameCount ?? 1);
             }
           }
-          // The devtools panel is requesting to capture a frame.
-          if (_window == null) {
-            if (message.data.constructor.name === "String") {
-              message.data = JSON.parse(message.data);
+          // The devtools panel is requesting to capture a frame. The content script
+          // also stores the request in sessionStorage (read at startup, for a capture
+          // that has to survive a reload); this event delivers it now, so drop the
+          // stored copy rather than let a later start pick it up again.
+          if (data) {
+            self._captureData = data;
+          }
+          if (_sessionStorage) {
+            try {
+              _sessionStorage.removeItem(webgpuInspectorCaptureFrameKey);
+            } catch (e) {
+              // Storage can be unavailable (sandboxed frames); nothing to clean up.
             }
-            self._captureData = message.data;
           }
         }
       }
@@ -663,6 +709,21 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
       if (this._captureData) {
         this._initCaptureData();
+      }
+    }
+
+    // Whether a frame capture is recording commands. An accessor so the object
+    // wrapper's fast path (GPUObjectWrapper.captureActive) can never disagree with
+    // it: while it is false, draws, copies and pass state calls go straight to the
+    // native methods without reaching _preMethodCall/_postMethodCall.
+    get _captureFrameRequest() {
+      return this.__captureFrameRequest;
+    }
+
+    set _captureFrameRequest(value) {
+      this.__captureFrameRequest = value;
+      if (this._gpuWrapper) {
+        this._gpuWrapper.captureActive = !!value;
       }
     }
 
@@ -1321,8 +1382,31 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
     }
 
+    // Whether messages have anywhere to go: a connected DevTools panel, or the local
+    // capture store (manual injection's initialize(), and the plugin bridge, which
+    // calls initialize() too).
+    get _messagesWanted() {
+      return this._panelConnected || this._localCapture !== null;
+    }
+
+    _setPanelConnected(connected) {
+      if (connected === this._panelConnected) {
+        return;
+      }
+      this._panelConnected = connected;
+      if (connected) {
+        this._panelEpoch++;
+      } else {
+        // Nothing queued is going anywhere.
+        this._pendingMessages = [];
+      }
+    }
+
     // Send a message to the devtools panel.
     _postMessage(message) {
+      if (!this._panelConnected && this._localCapture === null) {
+        return;
+      }
       this._tagMessage(message);
 
       // Feed the local capture store (manual-injection use case). Same
@@ -1333,7 +1417,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         this._localCapture.processMessage(message);
       }
 
-      this._sendToPanel(message);
+      if (this._panelConnected) {
+        this._sendToPanel(message);
+      }
     }
 
     // Send a binary payload chunk (CaptureBufferData / CaptureTextureData). `bytes` is the
@@ -1476,7 +1562,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         // with a layout from pipeline.getBindGroupLayout(#) also need
         // to be re-created. Patch in the replacement BindGroup if there is one.
         // Read from the object for the same reason as setPipeline above.
-        const objectRef = args[1].__replacementRef;
+        // setBindGroup(index, null) unbinds a slot, so the group may be null.
+        const objectRef = args[1]?.__replacementRef;
         if (objectRef !== undefined && objectRef.replacement) {
           args[1] = objectRef.replacement;
         }
@@ -1544,7 +1631,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
       // We want to be able to capture canvas textures, so we need to add COPY_SRC to
       // the usage flags of any textures created from canvases.
-      if ((object instanceof GPUCanvasContext) && method === "configure") {
+      if (method === "configure" && (object instanceof GPUCanvasContext)) {
         const descriptor = args[0];
         if (descriptor.usage) {
           descriptor.usage |= GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC;
@@ -1557,12 +1644,14 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     }
 
     // Called after a GPU method is called, allowing the inspector to wrap the result.
-    _postMethodCall(object, method, args, result, stacktrace) {
+    // `isBundle` is true for GPURenderBundleEncoder methods (decided when the method
+    // was wrapped, see CallKind.Bundle).
+    _postMethodCall(object, method, args, result, stacktrace, isBundle) {
       if (method === "end" && object.__timestampCapture) {
         this._resolvePassTimestamps(object.__timestampCapture);
       }
 
-      if (object instanceof GPURenderBundleEncoder && method !== "finish") {
+      if (isBundle && method !== "finish") {
         if (object._commands === undefined) {
           object._commands = [];
         }
@@ -1597,7 +1686,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         }
       }
 
-      if (method === "finish" && object instanceof GPURenderBundleEncoder) {
+      if (method === "finish" && isBundle) {
         result._commands = object._commands;
       }
 
@@ -1760,7 +1849,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         }
       }
 
-      if (object instanceof GPUDevice && object?.__id === undefined) {
+      // The id test first: it is a property read, and fails for every wrapped object.
+      if (object?.__id === undefined && object instanceof GPUDevice) {
         // If we haven't wrapped the object yet, so do it now.
         // Probably the GPUDevice where requestDevice happened
         // before we started recording.
@@ -2010,6 +2100,17 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
     }
 
+    // Called when an async GPU method's promise rejects. The rejection itself is passed on
+    // to the page by the wrapper; here an async pipeline the panel lists as pending is
+    // removed, since it will never resolve, and the error is reported against its id.
+    _onAsyncReject(object, method, args, id, error, stacktrace) {
+      if (method === "createRenderPipelineAsync" || method === "createComputePipelineAsync") {
+        const message = error?.message ?? String(error);
+        this._postMessage({ "action": Actions.ValidationError, id, message, stacktrace });
+        this._postMessage({ "action": Actions.DeleteObject, id });
+      }
+    }
+
     // Attach pipeline layout and shader modules to the pipeline so they are kept alive for the
     // lifetime of the pipeline. Otherwise the page dropping its own references to them would
     // collect their wrappers, and the inspector would report them deleted while the pipeline
@@ -2120,10 +2221,14 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // We don't need unique id's for some types of objects
       // and they get created so frequently they make the ID's
       // grow too quickly.
-      if (object instanceof GPUCommandEncoder ||
-          object instanceof GPUComputePassEncoder ||
-          object instanceof GPURenderPassEncoder ||
-          object instanceof GPUCommandBuffer) {
+      // Compared by constructor (these interfaces can't be subclassed into real GPU
+      // objects): several of them are created every frame, and four instanceof
+      // walks ran for each of them and for every other object.
+      const ctor = object?.constructor;
+      if (ctor === GPUCommandEncoder ||
+          ctor === GPUComputePassEncoder ||
+          ctor === GPURenderPassEncoder ||
+          ctor === GPUCommandBuffer) {
         return 0;
       }
       return this._objectID++;
@@ -2142,11 +2247,6 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
     }
 
-    // Is the object a number, string, boolean, null, or undefined?
-    _isPrimitiveType(obj) {
-      return !obj || obj.constructor === String || obj.constructor === Number || obj.constructor === Boolean;
-    }
-
     _isArrayBuffer(obj) {
       return !!obj && (obj instanceof ArrayBuffer ||
         (_SharedArrayBuffer !== null && obj instanceof _SharedArrayBuffer));
@@ -2163,73 +2263,15 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     }
 
     // Duplicate an array, optionally replacing GPU objects with their IDs so it can be serialized
-    // for sending to the devtools panel.
+    // for sending to the devtools panel. See utils/descriptor_json.js.
     _duplicateArray(array, replaceGpuObjects) {
-      const newArray = new Array(array.length);
-      for (let i = 0, l = array.length; i < l; ++i) {
-        const x = array[i];
-        if (this._isPrimitiveType(x)) {
-          newArray[i] = x;
-        } else if (x.__id !== undefined) {
-          if (replaceGpuObjects) {
-            // Replace GPU objects with an object containing just the id and class name.
-            // This allows the devtools panel to reference its version of the object.
-            newArray[i] = { __id: x.__id, __class: x.constructor.name };
-          } else {
-            newArray[i] = x;
-          }
-        } else if (this._isTypedArray(x)) {
-          newArray[i] = x;
-        } else if (this._isArray(x)) {
-          // Arrays and objects can be nested, so duplicate them recursively.
-          newArray[i] = this._duplicateArray(x, replaceGpuObjects);
-        } else if (x instanceof Object) {
-          // Arrays and objects can be nested, so duplicate them recursively.
-          newArray[i] = this._duplicateObject(x, replaceGpuObjects);
-        } else {
-          newArray[i] = x;
-        }
-      }
-      return newArray;
+      return duplicateArray(array, replaceGpuObjects);
     }
 
     // Duplicate an object, optionally replacing GPU objects with their IDs so it can be serialized
-    // for sending to the devtools panel.
+    // for sending to the devtools panel. See utils/descriptor_json.js.
     _duplicateObject(object, replaceGpuObjects) {
-      const obj = {};
-      for (const key in object) {
-        if (key.startsWith("_")) {
-          continue;
-        }
-        const x = object[key];
-        if (x === undefined) {
-          continue;
-        }
-        if (this._isPrimitiveType(x)) {
-          obj[key] = x;
-        } else if (x.__id !== undefined) {
-          if (replaceGpuObjects) {
-            // Replace GPU objects with an object containing just the id and class name.
-            // This allows the devtools panel to reference its version of the object.
-            obj[key] = { __id: x.__id, __class: x.constructor.name };
-          } else {
-            obj[key] = x;
-          }
-        } else if (x.label !== undefined) {
-          obj[key] = x;
-        } else if (this._isTypedArray(x)) {
-          obj[key] = x;
-        } else if (this._isArray(x)) {
-          // Arrays and objects can be nested, so duplicate them recursively.
-          obj[key] = this._duplicateArray(x, replaceGpuObjects);
-        } else if (x instanceof Object) {
-          // Arrays and objects can be nested, so duplicate them recursively.
-          obj[key] = this._duplicateObject(x, replaceGpuObjects);
-        } else {
-          obj[key] = x;
-        }
-      }
-      return obj;
+      return duplicateObject(object, replaceGpuObjects);
     }
 
     // If a shader was overridden with edited code, revert it to the original shader.
@@ -2328,6 +2370,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       this.enableRecording();
 
       objectMap.replacement = newShaderModule;
+      // From now on setPipeline/setBindGroup must check for replacements even
+      // outside a capture (see CallKind.SetPipeline in gpu_object_wrapper.js).
+      this._gpuWrapper.replacementsActive = true;
 
       // Create replacements for any RenderPipeline that uses shaderId
       for (const objectRef of this._objectReplacementMap.values()) {
@@ -2564,7 +2609,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
       this._hudLastUpdate = now;
 
-      const buffer = this._frameRate.buffer;
+      const frameRate = this._hudFrameRate();
+      const buffer = frameRate.buffer;
       let text = "";
       if (buffer.length) {
         let min = Infinity;
@@ -2573,7 +2619,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           min = Math.min(min, v);
           max = Math.max(max, v);
         }
-        const avg = this._frameRate.average;
+        const avg = frameRate.average;
         text = `${(1000 / avg).toFixed(0)} fps${SEP}${avg.toFixed(1)} ms (${min.toFixed(1)}${DASH}${max.toFixed(1)})`;
       }
       if (this._framePaused) {
@@ -2632,13 +2678,44 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // and iframe contexts, so the reported skip total aggregates them too — matching
     // the devtools panel, which sums skips across every context (the worker usually does
     // the actual rendering, so its drops dominate).
-    _updateFrameRate(deltaTime, skipped) {
-      this._frameRate.add(deltaTime);
-      this._frameIndex++;
+    //
+    // Worker frame times are kept apart from this context's own: the workers of this page
+    // share one rolling average, and workers forwarded from an iframe are keyed by its
+    // origin. They used to be pushed into this context's own _frameRate, mixing a
+    // worker's frame times with the main thread's, and every worker frame advanced
+    // _frameIndex — which also made a canvas texture the main thread got this frame
+    // look expired. The HUD shows this context's frame rate when it renders, and a
+    // worker's when only workers render (see _hudFrameRate).
+    _updateFrameRate(deltaTime, skipped, source) {
+      const key = source?.__webgpuInspectorIframeOrigin ?? source?.__webgpuInspectorFrameOrigin ?? "";
+      let rate = this._workerFrameRates.get(key);
+      if (rate === undefined) {
+        rate = new RollingAverage(60);
+        this._workerFrameRates.set(key, rate);
+      }
+      rate.add(deltaTime);
       this._skippedFrameTotal += (skipped || 0);
+      if (this._frameRate.buffer.length === 0) {
+        // Nothing renders on this thread: the frame counter follows the workers.
+        this._frameIndex++;
+      }
       if (this._inspectingStatusFrame) {
         this._updateFrameStatus();
       }
+    }
+
+    // The frame times the HUD and getFrameStats report: this context's own, or, when it
+    // renders nothing (all rendering is in workers), the first worker source's.
+    _hudFrameRate() {
+      if (this._frameRate.buffer.length > 0) {
+        return this._frameRate;
+      }
+      for (const rate of this._workerFrameRates.values()) {
+        if (rate.buffer.length > 0) {
+          return rate;
+        }
+      }
+      return this._frameRate;
     }
 
     // Snapshot of live frame-health metrics. Shared by the capture metadata
@@ -2646,7 +2723,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // frameStats request. gpu time is intentionally absent — it's only measured during
     // a timestamp capture, not continuously.
     getFrameStats() {
-      const buf = this._frameRate.buffer;
+      const frameRate = this._hudFrameRate();
+      const buf = frameRate.buffer;
       let worst = 0;
       for (let i = 0; i < buf.length; ++i) {
         if (buf[i] > worst) {
@@ -2655,7 +2733,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
       return {
         frameIndex: this._frameIndex,
-        avgFrameMs: this._frameRate.average,
+        avgFrameMs: frameRate.average,
         worstFrameMs: worst,
         cpuSubmitMs: this._lastCpuTime,
         refreshMs: this._refreshPeriod,
@@ -2744,19 +2822,10 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         this._rafFrameRendered = false;
       }
 
-      if (_sessionStorage) {
-        const captureData = _sessionStorage.getItem(webgpuInspectorCaptureFrameKey);
-        if (captureData) {
-          try {
-            this._captureData = JSON.parse(captureData);
-          } catch (e) {
-            this._captureData = null;
-          }
-          _sessionStorage.removeItem(webgpuInspectorCaptureFrameKey);
-
-        }
-      }
-
+      // A capture request arrives as the content script's Capture event (see
+      // eventCallback), or, across a reload, through sessionStorage read once at
+      // startup. Reading sessionStorage here cost a synchronous storage lookup on
+      // every rAF callback of every frame.
       if (this._captureData) {
         this._initCaptureData();
       }
@@ -3014,10 +3083,16 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // token so destroy() can drop the registration.
       const objectId = object.__id;
       const ctor = object.constructor;
-      const held = (ctor === GPUBuffer || ctor === GPUTexture || ctor === GPUDevice || ctor === GPUBindGroup)
-        ? { id: objectId, ctor }
-        : objectId;
-      this._garbageCollectionRegistry.register(object, held, object);
+      // The finalizer only acts on positive ids. Id 0 marks the per-frame transient
+      // objects (command encoders, pass encoders, command buffers; see getNextId) and
+      // canvas textures and their views get negative ids, so registering those only
+      // cost a registry entry and a finalization callback each, several times a frame.
+      if (objectId > 0) {
+        const held = (ctor === GPUBuffer || ctor === GPUTexture || ctor === GPUDevice || ctor === GPUBindGroup)
+          ? { id: objectId, ctor }
+          : objectId;
+        this._garbageCollectionRegistry.register(object, held, object);
+      }
 
       // Label changes are observed by the prototype accessors installed in
       // _wrapLabelAccessors, so nothing per-object is needed here.
@@ -3095,15 +3170,45 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       return obj;
     }
 
+    // The descriptor as JSON, with GPU objects replaced by { __id, __class }. Serialized in
+    // one pass, without the deep copy this used to make first (see descriptor_json.js).
+    // Skipped entirely when no panel or local capture will receive the message.
     _stringifyDescriptor(args) {
-      const descriptor = this._duplicateObject(args, true) ?? {};
-      let s = null;
-      try {
-        s = JSON.stringify(descriptor);
-      } catch (e) {
-        console.log(e.message);
+      if (!this._messagesWanted) {
+        return null;
       }
-      return s;
+      return stringifyDescriptor(args);
+    }
+
+    // Whether a canvas context's current texture matches what was last reported for it
+    // (to the current panel). Records the texture's properties when they differ.
+    _sameCanvasTexture(context, texture) {
+      let last = context.__lastTextureInfo;
+      if (last !== undefined &&
+          last.epoch === this._panelEpoch &&
+          last.width === texture.width &&
+          last.height === texture.height &&
+          last.depthOrArrayLayers === texture.depthOrArrayLayers &&
+          last.mipLevelCount === texture.mipLevelCount &&
+          last.sampleCount === texture.sampleCount &&
+          last.dimension === texture.dimension &&
+          last.format === texture.format &&
+          last.usage === texture.usage) {
+        return true;
+      }
+      last = {
+        epoch: this._panelEpoch,
+        width: texture.width,
+        height: texture.height,
+        depthOrArrayLayers: texture.depthOrArrayLayers,
+        mipLevelCount: texture.mipLevelCount,
+        sampleCount: texture.sampleCount,
+        dimension: texture.dimension,
+        format: texture.format,
+        usage: texture.usage
+      };
+      Object.defineProperty(context, "__lastTextureInfo", { value: last, enumerable: false, writable: true, configurable: true });
+      return false;
     }
 
     _sendAddObjectMessage(id, parent, type, descriptor, stacktrace, pending) {
@@ -3181,7 +3286,13 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         result.__device = object;
       } else if (method === "getCurrentTexture") {
         const id = result.__id;
-        if (result) {
+        // The canvas texture keeps the same id (minus the context's) every frame, and the
+        // panel and local capture store update their existing record on a re-add. So
+        // only report it when what it describes changed (a resize, a reconfigure), when
+        // a new panel connected, or while a capture is recording; this used to build and
+        // post the same message every frame.
+        if (result && this._messagesWanted &&
+            (this._captureFrameRequest || !this._sameCanvasTexture(object, result))) {
           const info = {
             size: [result.width, result.height, result.depthOrArrayLayers],
             mipLevelCount: result.mipLevelCount,
@@ -3225,7 +3336,19 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       } else if (method === "createView") {
         const id = result.__id;
         result.__texture = object;
-        this._sendAddObjectMessage(id, parent, "TextureView", this._stringifyDescriptor(args[0]), stacktrace);
+        const descriptor = this._stringifyDescriptor(args[0]);
+        // A view of a canvas texture also reuses one id every frame; as above, report it
+        // only when its descriptor (or the panel) changed, or during a capture.
+        const context = id < 0 ? object.__context : undefined;
+        const last = context?.__lastViewInfo;
+        if (context === undefined || this._captureFrameRequest || last === undefined ||
+            last.descriptor !== descriptor || last.epoch !== this._panelEpoch) {
+          if (context !== undefined && descriptor !== null) {
+            Object.defineProperty(context, "__lastViewInfo", { value: { descriptor, epoch: this._panelEpoch },
+              enumerable: false, writable: true, configurable: true });
+          }
+          this._sendAddObjectMessage(id, parent, "TextureView", descriptor, stacktrace);
+        }
       } else if (method === "createSampler") {
         const id = result.__id;
         this._sendAddObjectMessage(id, parent, "Sampler", this._stringifyDescriptor(args[0]), stacktrace);

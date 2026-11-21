@@ -182,6 +182,16 @@ export class InspectPanel {
 
     this.window.onTextureLoaded.addListener(this._textureLoaded, this);
 
+    // Object list and stats updates are applied once per animation frame rather than per
+    // message: a page creating and dropping objects every frame used to cost an <li>
+    // build or recycle, a filter pass and label writes for each AddObject and
+    // DeleteObject. Objects added and deleted between two flushes never get a widget at
+    // all. Animation frames don't run while the panel is hidden, so neither does this.
+    this._pendingAdds = new Map(); // object -> pending flag, in arrival order
+    this._pendingStats = new Map(); // object class -> an object of it, for _updateObjectStat
+    this._frameStatsDirty = false;
+    this._uiFlushScheduled = false;
+
     // Periodically clean up old recycled widgets.
     const cleanupInterval = 2000;
     setInterval(() => {
@@ -222,6 +232,7 @@ export class InspectPanel {
     // Procedurally inspect an object an object by simulating a click
     // on its Objects list widget. This will ensure the Objects list item
     // is expanded and selected.
+    this._flushPendingUi();
     if (object?.widget) {
       object.widget.group.expand();
       object.skipHistory = skipHistory;
@@ -282,6 +293,8 @@ export class InspectPanel {
   }
 
   _reset() {
+    this._pendingAdds?.clear();
+    this._pendingStats?.clear();
     this.database.reset();
     this.frameRatePlot.reset();
     this.objectCountPlot.reset();
@@ -377,6 +390,8 @@ export class InspectPanel {
 
   _validationError(error) {
     this._addObject(error, false);
+    // The code below needs the widgets in place.
+    this._flushPendingUi();
     if (error.object === this.inspectedObject?.id) {
       this._inspectObject(this.inspectedObject);
     }
@@ -392,6 +407,7 @@ export class InspectPanel {
   // exists. Mark it in the object list the same way a validation error does, but don't add it to the
   // validation error list: a destroyed render target can invalidate hundreds of bind groups at once.
   _objectInvalidated(id, object, reason) {
+    this._flushPendingUi();
     if (object.widget) {
       object.widget.element.classList.add("error");
       object.widget.errorMessage = reason;
@@ -413,7 +429,31 @@ export class InspectPanel {
     }
   }
 
+  // Per DeltaTime message: record the frame's samples (plain array writes), and leave
+  // the text, titles and drawing to the next animation frame (_renderFrameStats).
   _updateFrameStats() {
+    const db = this.database;
+    // All three series get a sample every frame so their x positions stay aligned.
+    // CPU is live; GPU holds its last captured value (0 until the first capture).
+    this.frameRateData.add(db.deltaFrameTime);
+    this.cpuTimeData.add(db.cpuFrameTime >= 0 ? db.cpuFrameTime : 0);
+    this.gpuTimeData.add(db.gpuFrameTime >= 0 ? db.gpuFrameTime : 0);
+    this.skippedData.add(db.skippedFrames);
+    if (this._objectCountMemory) {
+      const bytes = this._objectCountMemory === "texture" ? db.totalTextureMemory
+        : this._objectCountMemory === "buffer" ? db.totalBufferMemory
+        : db.totalTextureMemory + db.totalBufferMemory;
+      this.objectCountData.add(bytes / (1024 * 1024));
+    } else {
+      this.objectCountData.add(this._objectCountObject?.size ?? db.allObjects.size);
+    }
+    // The bound badge smooths the CPU ratio per frame.
+    this._updateCpuRatio();
+    this._frameStatsDirty = true;
+    this._scheduleUiFlush();
+  }
+
+  _renderFrameStats() {
     const db = this.database;
     this.uiFrameTime.text = `Frame Time: ${db.deltaFrameTime.toFixed(2)}ms`;
     const totalTextureMemory = db.totalTextureMemory.toLocaleString("en-US");
@@ -421,12 +461,6 @@ export class InspectPanel {
     const totalBufferMemory = db.totalBufferMemory.toLocaleString("en-US");
     this.uiTotalBufferMemory.text = `Buffer Memory: ${totalBufferMemory} Bytes`;
 
-    // All three series get a sample every frame so their x positions stay aligned.
-    // CPU is live; GPU holds its last captured value (0 until the first capture).
-    this.frameRateData.add(db.deltaFrameTime);
-    this.cpuTimeData.add(db.cpuFrameTime >= 0 ? db.cpuFrameTime : 0);
-    this.gpuTimeData.add(db.gpuFrameTime >= 0 ? db.gpuFrameTime : 0);
-    this.skippedData.add(db.skippedFrames);
     const plotTitle = (db.refreshPeriod > 0 ? `Refresh ${db.refreshPeriod.toFixed(2)}ms (dashed). ` : "") +
       (db.totalSkippedFrames > 0 ? `${db.totalSkippedFrames} dropped frames (red ticks).` : "No dropped frames.");
     if (plotTitle !== this._frameRatePlotTitle) {
@@ -446,14 +480,63 @@ export class InspectPanel {
       const bytes = this._objectCountMemory === "texture" ? db.totalTextureMemory
         : this._objectCountMemory === "buffer" ? db.totalBufferMemory
         : db.totalTextureMemory + db.totalBufferMemory;
-      this.objectCountData.add(bytes / (1024 * 1024));
       this.objectCountPlot.element.title = `${this._objectCountType}: ${formatBytes(bytes)} (${bytes.toLocaleString("en-US")} bytes). ` +
         "Estimated from the textures and buffers the page has created and not destroyed; drivers may pad or add metadata.";
     } else {
-      this.objectCountData.add(this._objectCountObject?.size ?? db.allObjects.size);
       this.objectCountPlot.element.title = "";
     }
     this.objectCountPlot.draw();
+  }
+
+  // Request one flush of the queued object list and stats updates on the next frame.
+  _scheduleUiFlush() {
+    if (this._uiFlushScheduled) {
+      return;
+    }
+    this._uiFlushScheduled = true;
+    requestAnimationFrame(() => this._flushPendingUi());
+  }
+
+  // Apply the queued updates now. Also called directly by anything that needs an
+  // object's widget to exist (inspecting an object, marking an error on it).
+  _flushPendingUi() {
+    this._uiFlushScheduled = false;
+    if (this._pendingAdds.size > 0) {
+      const adds = this._pendingAdds;
+      this._pendingAdds = new Map();
+      for (const [object, pending] of adds) {
+        this._addObjectNow(object, pending);
+      }
+    }
+    if (this._pendingStats.size > 0) {
+      for (const object of this._pendingStats.values()) {
+        this._updateObjectStat(object);
+      }
+      this._pendingStats.clear();
+    }
+    if (this._frameStatsDirty) {
+      this._frameStatsDirty = false;
+      this._renderFrameStats();
+    }
+  }
+
+  _queueObjectStat(object) {
+    if (object) {
+      this._pendingStats.set(object.constructor, object);
+      this._scheduleUiFlush();
+    }
+  }
+
+  // Per frame: smooth the CPU submit / frame interval ratio the bound badge uses.
+  _updateCpuRatio() {
+    const db = this.database;
+    const frame = db.deltaFrameTime;
+    if (!(frame > 0)) {
+      return;
+    }
+    const cpuRatio = db.cpuFrameTime > 0 ? db.cpuFrameTime / frame : 0;
+    this._cpuRatioEma = this._cpuRatioEma == null
+      ? cpuRatio : (this._cpuRatioEma * 0.8 + cpuRatio * 0.2);
   }
 
   // Classify the frame as CPU-, GPU-, or vsync-bound from the CPU submit / GPU busy
@@ -466,10 +549,10 @@ export class InspectPanel {
     if (!(frame > 0)) {
       return;
     }
-    const cpuRatio = db.cpuFrameTime > 0 ? db.cpuFrameTime / frame : 0;
     const gpuRatio = db.gpuFrameTime > 0 ? db.gpuFrameTime / frame : 0;
-    this._cpuRatioEma = this._cpuRatioEma == null
-      ? cpuRatio : (this._cpuRatioEma * 0.8 + cpuRatio * 0.2);
+    if (this._cpuRatioEma == null) {
+      return;
+    }
 
     let text, color;
     if (this._cpuRatioEma > 0.8) {
@@ -490,6 +573,9 @@ export class InspectPanel {
   }
 
   _objectLabelChanged(id, object, label) {
+    if (this._pendingAdds.has(object)) {
+      return; // Its widget is built with the current label.
+    }
     if (object?.widget?.nameWidget) {
       object.widget.nameWidget.text = label || object.constructor.className;
     }
@@ -519,6 +605,12 @@ export class InspectPanel {
   }
 
   _resolvePendingObject(id, object) {
+    if (this._pendingAdds.has(object)) {
+      // Not listed yet: list it straight under the resolved pipelines.
+      this._pendingAdds.set(object, false);
+      this._queueObjectStat(object);
+      return;
+    }
     const widget = object?.widget;
     if (widget) {
       widget.element.remove();
@@ -529,6 +621,8 @@ export class InspectPanel {
   }
 
   _deleteObject(id, object) {
+    // An object deleted before its widget was built just never gets one.
+    this._pendingAdds.delete(object);
     // Instead of deleting the objects widget from the DOM, recycle
     // it so the next time an object of this type is created, it will
     // use the recycled widget instead of creating a new one.
@@ -539,7 +633,7 @@ export class InspectPanel {
       widget._destroyTime = performance.now();
       object.widget = null;
     }
-    this._updateObjectStat(object);
+    this._queueObjectStat(object);
 
     if (object === this.inspectedObject) {
       if (this._inspectedInfoBox) {
@@ -607,7 +701,11 @@ export class InspectPanel {
   }
 
   _addObject(object, pending) {
-    this._updateObjectStat(object);
+    this._pendingAdds.set(object, pending);
+    this._queueObjectStat(object);
+  }
+
+  _addObjectNow(object, pending) {
     if (object instanceof Adapter) {
       this._addObjectToUI(object, this.uiAdapters);
     } else if (object instanceof Device) {

@@ -20,6 +20,13 @@
 * Workers on pages whose Content Security Policy blocks blob: workers now run uninspected with a console warning, instead of failing.
 * A worker's objects are removed from the Inspect panel when the worker is terminated or closes itself.
 * Workers now share one copy of the inspector source instead of each getting its own, and the Object Stacktraces setting now applies inside workers.
+* Draws, copies, pass state changes and queue writes now go straight to WebGPU when no capture is recording, cutting the inspector's per-call overhead.
+* The canvas texture is no longer re-reported to the panel every frame, and frame-time updates are batched with other notifications.
+* The page stops building inspector messages while the DevTools panel is closed.
+* Fixed rejected mapAsync, requestDevice and create*PipelineAsync calls hanging forever instead of rejecting. A failed async pipeline is now reported as an error and removed from the pending list.
+* Worker frame times no longer mix into the main thread's frame rate.
+* The Inspect panel applies object list and frame-stat updates once per animation frame, and skips that work while hidden.
+* Fixed setBindGroup(index, null) throwing during a capture.
 
 ## v1.8.0
 

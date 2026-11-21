@@ -53,6 +53,9 @@ export const PanelActions = {
   // Panel -> page: pause, resume, or step the page's requestAnimationFrame loop.
   // { mode: "pause" | "resume" | "step", frames }
   FramePause: "webgpu_inspect_frame_pause",
+  // Background -> page: whether a DevTools panel is connected for the tab. { connected }
+  // While none is, the page skips building messages nobody would receive.
+  PanelConnection: "webgpu_inspect_panel_connection",
   Capture: "webgpu_inspector_capture",
   InitializeInspector: "webgpu_initialize_inspector",
   InitializeRecorder: "webgpu_initialize_recorder",

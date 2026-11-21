@@ -246,7 +246,14 @@ try {
     });
     await page.goto(base + "../triangle.html");
     await new Promise((r) => setTimeout(r, 1500));
-    await page.evaluate(() => sessionStorage.setItem("WEBGPU_INSPECTOR_CAPTURE_FRAME", JSON.stringify({ frame: -1, captureFrameCount: 1 })));
+    // Request the capture the way content_script.js does: store the request (for a reload)
+    // and send the Capture event.
+    await page.evaluate(() => {
+      const data = JSON.stringify({ frame: -1, captureFrameCount: 1 });
+      sessionStorage.setItem("WEBGPU_INSPECTOR_CAPTURE_FRAME", data);
+      window.dispatchEvent(new CustomEvent("__WebGPUInspector", { detail: {
+        __webgpuInspector: true, __webgpuInspectorPanel: true, action: "webgpu_inspector_capture", data } }));
+    });
     await waitFor(page, () => window.__inspectorMessages.find((m) => m.action === "webgpu_inspect_capture_frame_commands"), undefined, 10000);
     const info = await page.evaluate(() => ({
       deltas: window.__inspectorMessages.filter((m) => m.action === "webgpu_inspect_delta_time").length,

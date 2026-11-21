@@ -14,7 +14,8 @@ import assert from "node:assert/strict";
 import {
   getStacktrace,
   setStacktraceKeyDepth,
-  clearStacktraceCache
+  clearStacktraceCache,
+  StacktraceCache
 } from "../../src/utils/stacktrace.js";
 
 // getStacktrace drops the Error header line and the frame directly below it
@@ -158,4 +159,18 @@ test("the cache does not grow without bound", () => {
     const stack = fn(wrapper);
     assert.equal(typeof stack, "string");
   }
+});
+
+test("StacktraceCache gives each distinct stacktrace one stable id", () => {
+  const cache = new StacktraceCache();
+  assert.equal(cache._setStacktrace(""), -1);
+  assert.equal(cache._getStacktrace(-1), "");
+  const a = cache._setStacktrace("f (a.js:1:1)|g (a.js:2:2)");
+  const b = cache._setStacktrace("h (b.js:1:1)");
+  assert.notEqual(a, b);
+  assert.equal(cache._setStacktrace("f (a.js:1:1)|g (a.js:2:2)"), a);
+  assert.equal(cache._setStacktrace("h (b.js:1:1)"), b);
+  assert.equal(cache._getStacktrace(a), "f (a.js:1:1)|g (a.js:2:2)");
+  assert.equal(cache._getStacktrace(b), "h (b.js:1:1)");
+  assert.equal(cache._getStacktrace(99), "");
 });
