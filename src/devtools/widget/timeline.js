@@ -1,5 +1,6 @@
 import { Widget } from "./widget.js";
 import { Div } from "./div.js";
+import { ensureCommandWidget } from "../command_list_view.js";
 
 const renderColor = "#4a8db8";
 const computeColor = "#a87cd0";
@@ -184,6 +185,8 @@ export class TimelineWidget extends Widget {
   }
 
   _jumpTo(command) {
+    // Command-list rows are built lazily: build (and expand) the pass and its debug groups first.
+    ensureCommandWidget(command);
     const headerSpan = command.header;
     if (!headerSpan?.element) {
       return;

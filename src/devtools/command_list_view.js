@@ -19,13 +19,18 @@ const _debugGroupColors = [
  * @property {function(id, className):string} getDisplayName - Object reference -> display string.
  * @property {function(command, commandIndex, widget):void} onSelectCommand - Row click handler.
  * @property {function(command, commandIndex):void} [onCommandRendered] - Per-command side effects
- *           (capture: object capture + stats). Called once for each rendered command, before the
- *           empty-debug-group skip.
+ *           (capture: object capture + stats). Called once for each command, in order, before the
+ *           empty-debug-group skip, when the list is rendered — independent of whether (or when)
+ *           the command's row is built.
+ * @property {function(command, commandIndex):void} [onCommandWidgetCreated] - Called after a
+ *           command's row (command.widget) or pass header (command.header) is built. Rows are built
+ *           lazily, so apply per-row state (filter visibility, markers, selection) here too.
  * @property {boolean} [supportsRenderBundles] - Enables render-bundle passes + executeBundles expansion.
  * @property {function(bundleId):Array|null} [getBundleCommands] - Subcommands for a render bundle.
  * @property {function(kind, passIndex, command, baseText):string} [decoratePassHeaderText] - Append
  *           label/duration to a pass header. kind is "render" | "compute" | "bundle".
- * @property {boolean} [autoSelectFirst] - Click the first rendered command after building.
+ * @property {boolean} [autoSelectFirst] - Click the first command's row after building (building it
+ *           if needed).
  * @property {boolean} [multiSelect] - When true, onSelectCommand receives the click event and the
  *           adapter owns selection highlighting (the built-in single-highlight is skipped).
  * @property {function(command):boolean} [getDisabledState] - When provided, each row renders an
@@ -69,14 +74,484 @@ function _createToggleCheckbox(adapter, command, commandIndex, parentWidget) {
   return checkbox;
 }
 
+// The list is built lazily so that frames with tens of thousands of commands open quickly:
+//   1. buildCommandTree walks every command once (eagerly) and produces a lightweight tree of
+//      plain objects describing the pass / debug-group nesting. No DOM is created here.
+//   2. The DOM for that tree is materialized on demand. A collapsible container (a pass with a
+//      visible header, or a debug group) only builds its contents when it is expanded, and a block
+//      of rows builds at most ROW_CHUNK rows at a time, followed by a "show more" row.
+// Small frames (<= BUILD_BUDGET rows) are built fully expanded, exactly as before. In larger frames,
+// containers holding more than COLLAPSE_THRESHOLD rows start collapsed, and each build action
+// (initial render, expanding a header) stops auto-expanding nested containers once BUILD_BUDGET rows
+// have been built.
+//
+// Because rows may not exist yet, code that needs a command's row must call
+// ensureCommandWidget(command), which builds and expands everything around the command first.
+
+/** Collapsible containers with more rows than this start collapsed in large frames. */
+export const COLLAPSE_THRESHOLD = 200;
+/** Rows built per action before nested containers stop auto-expanding; also the "small frame" size. */
+export const BUILD_BUDGET = 1000;
+/** Rows built per block at a time; the rest are behind a "show more" row. */
+export const ROW_CHUNK = 1000;
+// A block shows at least this many rows when the budget is exhausted, and doesn't leave fewer than
+// MIN_HIDDEN_ROWS behind a "show more" row.
+const MIN_VISIBLE_ROWS = 50;
+const MIN_HIDDEN_ROWS = 20;
+
+function _newNode(kind, parent, props) {
+  const node = { kind, parent, children: [], rowCount: 0, removed: false, ...props };
+  if (parent) {
+    parent.children.push(node);
+  }
+  return node;
+}
+
+function _newBlock(parent, cls, props) {
+  return _newNode("block", parent, { cls, rows: [], ...props });
+}
+
+function _countRows(node) {
+  if (node.kind === "block") {
+    node.rowCount = node.rows.length;
+    return node.rowCount;
+  }
+  let count = 0;
+  for (const child of node.children) {
+    if (!child.removed) {
+      count += _countRows(child);
+    }
+  }
+  node.rowCount = count;
+  return count;
+}
+
 /**
- * Render a pass-grouped command list into `parent`.
+ * Build the pass / debug-group structure of a command list without creating any DOM.
+ *
+ * Node kinds:
+ *  - "root":  { children }
+ *  - "group": a debug group. { label, colorIndex, groupIndex, children }
+ *  - "pass":  a render/compute pass or render bundle. { passKind: "render"|"compute"|"bundle"|
+ *             "continuation", command, commandIndex, passIndex, children: [block] }. A
+ *             "continuation" pass resumes a pass after a debug group boundary; its header is hidden.
+ *  - "block": a run of command rows. { cls, passIndex, object, rows: [{command, commandIndex, cmdType}] }
+ * Every node has { parent, rowCount, removed }. Removed (empty) blocks are skipped when rendering.
+ *
+ * Side effects on each command record: sets command.id and, for pass-begin commands, _passIndex;
+ * clears widget/header from any earlier render; records the row location used by
+ * ensureCommandWidget.
+ *
+ * @param {Array<Object>} commands
+ * @param {{supportsRenderBundles?: boolean, onCommand?: function(command, commandIndex):void}} [options]
+ *        onCommand is called for every walked command, in order, before the empty-debug-group skip.
+ * @returns {{root: Object, passEncoderCommands: Map, firstCommand: ?Object, totalRows: number}}
+ */
+export function buildCommandTree(commands, options) {
+  const supportsRenderBundles = !!options?.supportsRenderBundles;
+  const onCommand = options?.onCommand;
+
+  // Pass index is based on end, not begin, so prepare the pass index map first.
+  const passEncoderMap = new Map();
+  let renderPassIndex = 0;
+  let computePassIndex = 0;
+  let renderBundleIndex = 0;
+  for (let commandIndex = 0, numCommands = commands.length; commandIndex < numCommands; ++commandIndex) {
+    const command = commands[commandIndex];
+    if (!command) {
+      continue;
+    }
+    command.id = commandIndex;
+    // Rows/headers from an earlier render of the same records (Recorder re-renders) are stale.
+    command.widget = null;
+    command.header = null;
+    command._cmdListBlock = null;
+    command._cmdListPass = null;
+    const method = command.method;
+    if (method === "beginRenderPass") {
+      passEncoderMap.set(command.result, -1);
+    } else if (method === "beginComputePass") {
+      passEncoderMap.set(command.result, -2);
+    } else if (method === "end") {
+      const type = passEncoderMap.get(command.object);
+      if (type === -1) {
+        passEncoderMap.set(command.object, renderPassIndex++);
+      } else if (type === -2) {
+        passEncoderMap.set(command.object, computePassIndex++);
+      }
+    } else if (supportsRenderBundles && method === "createRenderBundleEncoder") {
+      passEncoderMap.set(command.result, -3);
+    } else if (supportsRenderBundles && method === "finish") {
+      const type = passEncoderMap.get(command.object);
+      if (type === -3) {
+        passEncoderMap.set(command.object, renderBundleIndex++);
+      }
+    }
+  }
+
+  const root = _newNode("root", null, {});
+  const debugGroupStack = [root];
+  let debugGroupIndex = 0;
+  let nestedDebugGroup = 0;
+  let currentBlock = _newBlock(root, "capture_commandBlock");
+  const passEncoderCommands = new Map();
+  let firstCommand = null;
+
+  const dropIfEmpty = (block) => {
+    if (!block.rows.length) {
+      block.removed = true;
+    }
+  };
+
+  for (let commandIndex = 0, numCommands = commands.length; commandIndex < numCommands; ++commandIndex) {
+    const command = commands[commandIndex];
+    if (!command) {
+      break;
+    }
+    const method = command.method;
+    const args = command.args;
+
+    if (onCommand) {
+      onCommand(command, commandIndex);
+    }
+
+    // skip empty debug groups
+    if (method === "pushDebugGroup") {
+      let index = commandIndex + 1;
+      let nextCommand = commands[index];
+      let found = false;
+      let nestedGroup = 1;
+      while (nextCommand) {
+        const nextMethod = nextCommand.method;
+        if (nextMethod === "pushDebugGroup") {
+          nestedGroup++;
+        } else if (nextMethod === "popDebugGroup") {
+          nestedGroup--;
+          if (nestedGroup === 0) {
+            break;
+          }
+        } else {
+          found = true;
+          break;
+        }
+        index++;
+        nextCommand = commands[index];
+      }
+
+      if (!found) {
+        commandIndex = index;
+        continue;
+      }
+    }
+
+    let debugGroup = debugGroupStack[debugGroupStack.length - 1];
+
+    if (method === "beginRenderPass" || method === "beginComputePass" ||
+        (supportsRenderBundles && method === "createRenderBundleEncoder")) {
+      const isBundle = method === "createRenderBundleEncoder";
+      const passIndex = isBundle ? (command.result.__id ?? passEncoderMap.get(command.result)) : passEncoderMap.get(command.result);
+      passEncoderCommands.set(command.result, [command]);
+      command._passIndex = passIndex;
+      dropIfEmpty(currentBlock);
+      const passKind = method === "beginRenderPass" ? "render" : isBundle ? "bundle" : "compute";
+      const pass = _newNode("pass", debugGroup, { passKind, command, commandIndex, passIndex });
+      command._cmdListPass = pass;
+      currentBlock = _newBlock(pass, passKind === "render" ? "capture_renderpass_block" : null,
+        { passIndex, object: isBundle ? command.result : undefined });
+    } else if (method === "popDebugGroup") {
+      if (debugGroupStack.length > 1) {
+        debugGroupStack.pop();
+      }
+      debugGroup = debugGroupStack[debugGroupStack.length - 1];
+      dropIfEmpty(currentBlock);
+      currentBlock = _newBlock(debugGroup, "capture_commandBlock");
+    } else if (method !== "pushDebugGroup") {
+      const object = command.object;
+      const commandArray = passEncoderCommands.get(object);
+      if (commandArray) {
+        commandArray.push(command);
+      }
+
+      if (passEncoderMap.has(object)) {
+        const passIndex = passEncoderMap.get(object);
+        if (currentBlock.passIndex !== passIndex) {
+          dropIfEmpty(currentBlock);
+          const pass = _newNode("pass", debugGroup, { passKind: "continuation", command: null, commandIndex: -1, passIndex });
+          currentBlock = _newBlock(pass, "capture_renderpass_block", { passIndex });
+        }
+      }
+    }
+
+    if (method !== "pushDebugGroup" && method !== "popDebugGroup") {
+      const cmdType = ["capture_command"];
+      if (method === "draw" || method === "drawIndexed" || method === "drawIndirect" || method === "drawIndexedIndirect" ||
+          method === "dispatchWorkgroups" || method == "dispatchWorkgroupsIndirect") {
+        cmdType.push("capture_drawcall");
+      }
+      command._cmdListBlock = currentBlock;
+      command._cmdListRow = currentBlock.rows.length;
+      currentBlock.rows.push({ command, commandIndex, cmdType });
+      if (!firstCommand) {
+        firstCommand = command;
+      }
+    }
+
+    if (method === "pushDebugGroup") {
+      const grp = _newNode("group", debugGroup, {
+        label: args[0],
+        colorIndex: nestedDebugGroup % _debugGroupColors.length,
+        groupIndex: debugGroupIndex,
+      });
+      nestedDebugGroup++;
+      debugGroupStack.push(grp);
+      debugGroupIndex++;
+      debugGroup = grp;
+      dropIfEmpty(currentBlock);
+      currentBlock = _newBlock(debugGroup, "capture_commandBlock");
+    }
+
+    if (method == "popDebugGroup") {
+      nestedDebugGroup = Math.max(0, nestedDebugGroup - 1);
+    }
+
+    if (method === "end") {
+      dropIfEmpty(currentBlock);
+      currentBlock = _newBlock(debugGroup, "capture_commandBlock");
+    }
+
+    if (supportsRenderBundles && method === "finish" && command.object === currentBlock.object) {
+      dropIfEmpty(currentBlock);
+      currentBlock = _newBlock(debugGroup, "capture_commandBlock");
+    }
+  }
+
+  const totalRows = _countRows(root);
+  return { root, passEncoderCommands, firstCommand, totalRows };
+}
+
+/**
+ * Whether a command has a row in a rendered command list (built yet or not). Debug-group push/pop
+ * commands and commands inside skipped empty debug groups have none.
+ * @param {Object} command
+ * @returns {boolean}
+ */
+export function hasCommandRow(command) {
+  return !!command?._cmdListBlock;
+}
+
+/**
+ * Return the row widget of a command, first building (and expanding) every pass and debug group
+ * that contains it. Use this instead of reading command.widget directly whenever the row is about
+ * to be clicked, scrolled to, or decorated: rows of collapsed containers are not built until needed.
+ * For a pass-begin command this also builds its pass header (command.header).
+ * @param {Object} command
+ * @returns {?Widget} The row widget, or null when the command has no row.
+ */
+export function ensureCommandWidget(command) {
+  const block = command?._cmdListBlock;
+  if (!block) {
+    return command?.widget ?? null;
+  }
+  const chain = [];
+  let root = block;
+  while (root.parent) {
+    root = root.parent;
+    chain.push(root);
+  }
+  const ctx = root.ctx;
+  if (!ctx) {
+    return command.widget ?? null;
+  }
+  ctx.budget = BUILD_BUDGET;
+  // Expand from the outermost container inward: expanding a container builds its children's
+  // headers, which the next level down needs.
+  for (let i = chain.length - 1; i >= 0; --i) {
+    const node = chain[i];
+    if ((node.kind === "group" || node.kind === "pass") && !node.expanded) {
+      _setExpanded(ctx, node, true);
+    }
+  }
+  if (block.built <= command._cmdListRow) {
+    // Build a few rows past the target so it isn't the last thing before the "show more" row.
+    _buildRows(ctx, block, Math.min(block.rows.length, command._cmdListRow + 1 + MIN_HIDDEN_ROWS));
+  }
+  return command.widget ?? null;
+}
+
+function _wireToggle(ctx, node, header) {
+  header.element.onclick = () => {
+    ctx.budget = BUILD_BUDGET;
+    _setExpanded(ctx, node, !node.expanded);
+  };
+}
+
+// Expand or collapse a pass or debug group, building its contents the first time it is expanded.
+function _setExpanded(ctx, node, expanded) {
+  if (!node.contentWidget) {
+    return; // Not materialized (its parent isn't built); ensureCommandWidget expands parents first.
+  }
+  node.expanded = expanded;
+  node.contentWidget.element.classList.toggle("collapsed", !expanded);
+  if (node.headerIcon) {
+    node.headerIcon.text = expanded ? "-" : "+";
+    node.headerExtra.text = expanded ? "" : "...";
+  }
+  if (expanded && !node.contentBuilt) {
+    node.contentBuilt = true;
+    if (node.kind === "pass") {
+      const block = node.children[0];
+      if (block && !block.removed) {
+        _buildRows(ctx, block, _initialRowCount(ctx, block));
+      }
+    } else {
+      _buildChildren(ctx, node, node.contentWidget);
+    }
+  }
+}
+
+function _shouldExpand(ctx, node) {
+  return ctx.small || (node.rowCount <= COLLAPSE_THRESHOLD && node.rowCount <= ctx.budget);
+}
+
+function _initialRowCount(ctx, block) {
+  const n = block.rows.length;
+  let count = Math.min(n, Math.max(Math.min(ROW_CHUNK, ctx.budget), MIN_VISIBLE_ROWS));
+  if (n - count < MIN_HIDDEN_ROWS) {
+    count = n;
+  }
+  return count;
+}
+
+function _buildChildren(ctx, node, parentWidget) {
+  for (const child of node.children) {
+    if (!child.removed) {
+      _buildNode(ctx, child, parentWidget);
+    }
+  }
+}
+
+function _createBlockWidget(block, parentWidget) {
+  block.built = 0;
+  block.widget = block.cls ? new Div(parentWidget, { class: block.cls }) : new Div(parentWidget);
+  return block.widget;
+}
+
+// Build rows [block.built, upTo) and keep a trailing "show more" row while rows remain.
+function _buildRows(ctx, block, upTo) {
+  if (!block.widget) {
+    return;
+  }
+  if (block.moreRow) {
+    block.moreRow.remove();
+    block.moreRow = null;
+  }
+  const start = block.built;
+  for (let i = start; i < upTo; ++i) {
+    const row = block.rows[i];
+    ctx.createCommandWidget(block.widget, block.passIndex, row.commandIndex, row.command, row.cmdType, true);
+  }
+  if (upTo > start) {
+    block.built = upTo;
+    ctx.budget -= upTo - start;
+  }
+  const remaining = block.rows.length - block.built;
+  if (remaining > 0) {
+    const more = new Div(block.widget, {
+      class: ["capture_command", "capture_command_more"],
+      text: `... ${remaining} more command${remaining === 1 ? "" : "s"} (click to show ${Math.min(remaining, ROW_CHUNK)})`,
+      style: "font-style: italic; opacity: 0.8;",
+    });
+    more.element.onclick = () => {
+      ctx.budget = BUILD_BUDGET;
+      _buildRows(ctx, block, Math.min(block.rows.length, block.built + ROW_CHUNK));
+    };
+    block.moreRow = more;
+  }
+}
+
+function _buildNode(ctx, node, parentWidget) {
+  if (node.kind === "block") {
+    _createBlockWidget(node, parentWidget);
+    _buildRows(ctx, node, _initialRowCount(ctx, node));
+  } else if (node.kind === "pass") {
+    _buildPass(ctx, node, parentWidget);
+  } else if (node.kind === "group") {
+    _buildGroup(ctx, node, parentWidget);
+  }
+}
+
+const _passStyles = {
+  render: { cls: "capture_renderpass", idPrefix: "RenderPass", headerCls: "capture_renderpass_header", title: "Render Pass" },
+  compute: { cls: "capture_computepass", idPrefix: "ComputePass", headerCls: "capture_computepass_header", title: "Compute Pass" },
+  bundle: { cls: "capture_renderbundle", idPrefix: "RenderBundle", headerCls: "capture_renderbundle_header", title: "Render Bundle" },
+  continuation: { cls: "capture_renderpass", idPrefix: "RenderPass", headerCls: "capture_renderpass_header", title: "Render Pass" },
+};
+
+function _buildPass(ctx, node, parentWidget) {
+  const { adapter } = ctx;
+  const passIndex = node.passIndex;
+  const isContinuation = node.passKind === "continuation";
+  const style = _passStyles[node.passKind];
+  const wrapper = isContinuation
+    ? new Div(parentWidget, { class: style.cls, style: "margin-top: 5px;" })
+    : new Div(parentWidget, { class: style.cls });
+
+  const header = isContinuation
+    ? new Div(wrapper, { id: `${style.idPrefix}_${passIndex}`, class: style.headerCls, style: "display: none;" })
+    : new Div(wrapper, { id: `${style.idPrefix}_${passIndex}`, class: style.headerCls });
+  const command = node.command;
+  // Pass-level enable/disable checkbox reflecting the begin command (Recorder panel).
+  if (adapter.getDisabledState && (node.passKind === "render" || node.passKind === "compute")) {
+    _createToggleCheckbox(adapter, command, node.commandIndex, header);
+  }
+  const headerIcon = new Span(header, { text: `-`, style: "margin-right: 10px; font-size: 12pt;"});
+  if (isContinuation) {
+    new Span(header, { text: `${style.title} ${passIndex}` });
+  } else {
+    command.header = new Span(header, { text: ctx.decoratePassHeaderText(node.passKind, passIndex, command, `${style.title} ${passIndex}`) });
+  }
+  const headerExtra = new Span(header, { style: "margin-left: 10px;" });
+  node.headerIcon = headerIcon;
+  node.headerExtra = headerExtra;
+
+  const block = node.children[0];
+  const blockWidget = block && !block.removed ? _createBlockWidget(block, wrapper) : new Div(wrapper);
+  node.contentWidget = blockWidget;
+  node.contentBuilt = false;
+  _wireToggle(ctx, node, header);
+
+  // A continuation's header is hidden, so it can't be collapsed (its rows are still chunked).
+  _setExpanded(ctx, node, isContinuation || _shouldExpand(ctx, node));
+
+  if (!isContinuation && adapter.onCommandWidgetCreated) {
+    adapter.onCommandWidgetCreated(command, node.commandIndex);
+  }
+}
+
+function _buildGroup(ctx, node, parentWidget) {
+  const grpIndex = _debugGroupColors[node.colorIndex];
+  const header = new Div(parentWidget, { id: `DebugGroup_${node.groupIndex}`, class: ["capture_debugGroup_header", grpIndex[0]] });
+  node.headerIcon = new Span(header, { text: `-`, style: "margin-right: 10px; font-size: 12pt;" });
+  new Span(header, { text: `${node.label}` });
+  node.headerExtra = new Span(header, { style: "margin-left: 10px;" });
+  node.contentWidget = new Div(parentWidget, { class: ["capture_debugGroup", grpIndex[1]] });
+  node.contentBuilt = false;
+  _wireToggle(ctx, node, header);
+  _setExpanded(ctx, node, _shouldExpand(ctx, node));
+}
+
+/**
+ * Render a pass-grouped command list into `parent`. The pass / debug-group structure and
+ * adapter.onCommandRendered run for every command up front; command rows are built lazily (see the
+ * notes at the top of this section and ensureCommandWidget).
  * @param {Widget} parent - Container to append the command frame into.
  * @param {Array<Object>} commands - The command records.
  * @param {CommandListAdapter} adapter
  * @param {{lastSelectedCommand: ?Widget}} [selectionState] - Mutable selection holder. Capture passes
  *        its per-tab state object so highlight survives tab switches; recorder passes a fresh object.
- * @returns {{frameContents: Widget, passEncoderCommands: Map, firstCommandWidget: ?Widget}}
+ * @returns {{frameContents: Widget, passEncoderCommands: Map, firstCommand: ?Object,
+ *           firstCommandWidget: ?Widget}} firstCommandWidget is a getter that builds the first row
+ *           (via ensureCommandWidget) when read.
  */
 export function renderCommandList(parent, commands, adapter, selectionState) {
   selectionState = selectionState || { lastSelectedCommand: null };
@@ -84,29 +559,25 @@ export function renderCommandList(parent, commands, adapter, selectionState) {
   const supportsRenderBundles = !!adapter.supportsRenderBundles;
   const decoratePassHeaderText = adapter.decoratePassHeaderText || ((kind, passIndex, command, baseText) => baseText);
 
-  const frameContents = new Div(parent, { class: "capture_frame" });
+  const { root, passEncoderCommands, firstCommand, totalRows } = buildCommandTree(commands, {
+    supportsRenderBundles,
+    onCommand: adapter.onCommandRendered,
+  });
 
-  const debugGroupStack = [frameContents];
+  // Labels of open debug groups, for pushDebugGroup/popDebugGroup rows inside render bundles.
   const debugGroupLabelStack = [];
-  let debugGroupIndex = 0;
 
-  let currentBlock = new Div(frameContents, { class: "capture_commandBlock" });
-
-  const passEncoderCommands = new Map();
-  let nestedDebugGroup = 0;
-  let firstCommandWidget = null;
-
-  // Builds a single command row. Declared here so it can capture the adapter/selection and recurse
-  // into render-bundle subcommands.
-  function createCommandWidget(parentBlock, commandIndex, command, cmdType) {
+  // Builds a single command row. Recurses into render-bundle subcommands. isListRow is false for
+  // those subcommands, which aren't part of `commands`.
+  function createCommandWidget(parentBlock, passIndex, commandIndex, command, cmdType, isListRow) {
     const method = command.method;
     const args = command.args;
     const cmd = new Div(parentBlock, { id: `CaptureCommand_${commandIndex}`, class: cmdType });
 
     if (method === "end") {
-      cmd.element.id = `Pass_${parentBlock._passIndex}_end`;
+      cmd.element.id = `Pass_${passIndex}_end`;
     } else if (method === "beginRenderPass") {
-      cmd.element.id = `RenderPass_${parentBlock._passIndex}_begin`;
+      cmd.element.id = `RenderPass_${passIndex}_begin`;
     }
 
     command.widget = cmd;
@@ -165,7 +636,7 @@ export function renderCommandList(parent, commands, adapter, selectionState) {
         const bundleCommands = adapter.getBundleCommands ? adapter.getBundleCommands(bundle.__id) : null;
         if (bundleCommands) {
           for (const bndCommand of bundleCommands) {
-            createCommandWidget(bundleGrp, ci++, bndCommand, ["capture_command"]);
+            createCommandWidget(bundleGrp, undefined, ci++, bndCommand, ["capture_command"], false);
           }
         }
       }
@@ -305,292 +776,41 @@ export function renderCommandList(parent, commands, adapter, selectionState) {
       };
     }
 
+    if (isListRow && adapter.onCommandWidgetCreated) {
+      adapter.onCommandWidgetCreated(command, commandIndex);
+    }
+
     return cmd;
   }
 
-  // Pass index is based on end, not begin, so prepare the pass index map first.
-  const passEncoderMap = new Map();
-  let renderPassIndex = 0;
-  let computePassIndex = 0;
-  let renderBundleIndex = 0;
-  for (let commandIndex = 0, numCommands = commands.length; commandIndex < numCommands; ++commandIndex) {
-    const command = commands[commandIndex];
-    if (!command) {
-      continue;
-    }
-    command.id = commandIndex;
-    const method = command.method;
-    if (method === "beginRenderPass") {
-      passEncoderMap.set(command.result, -1);
-    } else if (method === "beginComputePass") {
-      passEncoderMap.set(command.result, -2);
-    } else if (method === "end") {
-      const type = passEncoderMap.get(command.object);
-      if (type === -1) {
-        passEncoderMap.set(command.object, renderPassIndex++);
-      } else if (type === -2) {
-        passEncoderMap.set(command.object, computePassIndex++);
-      }
-    } else if (supportsRenderBundles && method === "createRenderBundleEncoder") {
-      passEncoderMap.set(command.result, -3);
-    } else if (supportsRenderBundles && method === "finish") {
-      const type = passEncoderMap.get(command.object);
-      if (type === -3) {
-        passEncoderMap.set(command.object, renderBundleIndex++);
-      }
-    }
+  const frameContents = new Div(parent, { class: "capture_frame" });
+
+  const ctx = {
+    adapter,
+    decoratePassHeaderText,
+    createCommandWidget,
+    // Small frames are built fully expanded, as before lazy building.
+    small: totalRows <= BUILD_BUDGET,
+    budget: BUILD_BUDGET,
+  };
+  root.ctx = ctx;
+  root.contentWidget = frameContents;
+  root.expanded = true;
+  root.contentBuilt = true;
+  _buildChildren(ctx, root, frameContents);
+
+  const result = {
+    frameContents,
+    passEncoderCommands,
+    firstCommand,
+    get firstCommandWidget() {
+      return firstCommand ? ensureCommandWidget(firstCommand) : null;
+    },
+  };
+
+  if (adapter.autoSelectFirst) {
+    result.firstCommandWidget?.element.click();
   }
 
-  for (let commandIndex = 0, numCommands = commands.length; commandIndex < numCommands; ++commandIndex) {
-    const command = commands[commandIndex];
-    if (!command) {
-      break;
-    }
-    const method = command.method;
-    const args = command.args;
-
-    if (adapter.onCommandRendered) {
-      adapter.onCommandRendered(command, commandIndex);
-    }
-
-    // skip empty debug groups
-    if (method === "pushDebugGroup") {
-      let index = commandIndex + 1;
-      let nextCommand = commands[index];
-      let found = false;
-      let nestedGroup = 1;
-      while (nextCommand) {
-        const nextMethod = nextCommand.method;
-        if (nextMethod === "pushDebugGroup") {
-          nestedGroup++;
-        } else if (nextMethod === "popDebugGroup") {
-          nestedGroup--;
-          if (nestedGroup === 0) {
-            break;
-          }
-        } else {
-          found = true;
-          break;
-        }
-        index++;
-        nextCommand = commands[index];
-      }
-
-      if (!found) {
-        commandIndex = index;
-        continue;
-      }
-    }
-
-    let debugGroup = debugGroupStack[debugGroupStack.length - 1];
-
-    if (method === "beginRenderPass") {
-      const passIndex = passEncoderMap.get(command.result);
-
-      passEncoderCommands.set(command.result, [command]);
-
-      command._passIndex = passIndex;
-      if (!currentBlock.children.length) {
-        currentBlock.remove();
-      }
-      currentBlock = new Div(debugGroup, { class: "capture_renderpass" });
-
-      const header = new Div(currentBlock, { id: `RenderPass_${passIndex}`, class: "capture_renderpass_header" });
-      // Pass-level enable/disable checkbox reflecting the beginRenderPass command (Recorder panel).
-      if (adapter.getDisabledState) {
-        _createToggleCheckbox(adapter, command, commandIndex, header);
-      }
-      const headerIcon = new Span(header, { text: `-`, style: "margin-right: 10px; font-size: 12pt;"});
-      const headerText = decoratePassHeaderText("render", passIndex, command, `Render Pass ${passIndex}`);
-      command.header = new Span(header, { text: headerText });
-      const extra = new Span(header, { style: "margin-left: 10px;" });
-      const block = new Div(currentBlock, { class: "capture_renderpass_block" });
-      header.element.onclick = () => {
-        block.element.classList.toggle("collapsed");
-        if (block.element.classList.contains("collapsed")) {
-          headerIcon.text = "+";
-          extra.text = "...";
-        } else {
-          headerIcon.text = "-";
-          extra.text = "";
-        }
-      };
-      currentBlock = block;
-      currentBlock._passIndex = passIndex;
-    } else if (method === "beginComputePass") {
-      const passIndex = passEncoderMap.get(command.result);
-
-      passEncoderCommands.set(command.result, [command]);
-
-      command._passIndex = passIndex;
-      if (!currentBlock.children.length) {
-        currentBlock.remove();
-      }
-      currentBlock = new Div(debugGroup, { class: "capture_computepass" });
-      const header = new Div(currentBlock, { id: `ComputePass_${passIndex}`, class: "capture_computepass_header" });
-      // Pass-level enable/disable checkbox reflecting the beginComputePass command (Recorder panel).
-      if (adapter.getDisabledState) {
-        _createToggleCheckbox(adapter, command, commandIndex, header);
-      }
-      const headerIcon = new Span(header, { text: `-`, style: "margin-right: 10px; font-size: 12pt;"});
-      const computeHeaderText = decoratePassHeaderText("compute", passIndex, command, `Compute Pass ${passIndex}`);
-      command.header = new Span(header, { text: computeHeaderText });
-      const extra = new Span(header, { style: "margin-left: 10px;" });
-      const block = new Div(currentBlock);
-      header.element.onclick = () => {
-        block.element.classList.toggle("collapsed");
-        if (block.element.classList.contains("collapsed")) {
-          headerIcon.text = "+";
-          extra.text = "...";
-        } else {
-          headerIcon.text = "-";
-          extra.text = "";
-        }
-      };
-      currentBlock = block;
-      currentBlock._passIndex = passIndex;
-    } else if (supportsRenderBundles && method === "createRenderBundleEncoder") {
-      const passIndex = command.result.__id ?? passEncoderMap.get(command.result);
-
-      passEncoderCommands.set(command.result, [command]);
-
-      command._passIndex = passIndex;
-      if (!currentBlock.children.length) {
-        currentBlock.remove();
-      }
-      currentBlock = new Div(debugGroup, { class: "capture_renderbundle" });
-      const header = new Div(currentBlock, { id: `RenderBundle_${passIndex}`, class: "capture_renderbundle_header" });
-      const headerIcon = new Span(header, { text: `-`, style: "margin-right: 10px; font-size: 12pt;"});
-      command.header = new Span(header, { text: decoratePassHeaderText("bundle", passIndex, command, `Render Bundle ${passIndex}`) });
-      const extra = new Span(header, { style: "margin-left: 10px;" });
-      const block = new Div(currentBlock);
-      header.element.onclick = () => {
-        block.element.classList.toggle("collapsed");
-        if (block.element.classList.contains("collapsed")) {
-          headerIcon.text = "+";
-          extra.text = "...";
-        } else {
-          headerIcon.text = "-";
-          extra.text = "";
-        }
-      };
-      currentBlock = block;
-      currentBlock._passIndex = passIndex;
-      currentBlock._object = command.result;
-    } else if (method === "popDebugGroup") {
-      debugGroupStack.pop();
-      debugGroup = debugGroupStack[debugGroupStack.length - 1];
-      if (!currentBlock.children.length) {
-        currentBlock.remove();
-      }
-      currentBlock = new Div(debugGroup, { class: "capture_commandBlock" });
-    } else if (method !== "pushDebugGroup") {
-      const object = command.object;
-      const commandArray = passEncoderCommands.get(object);
-      if (commandArray) {
-        commandArray.push(command);
-      }
-
-      if (passEncoderMap.has(object)) {
-        const passIndex = passEncoderMap.get(object);
-        if (currentBlock._passIndex !== passIndex) {
-          if (!currentBlock.children.length) {
-            currentBlock.remove();
-          }
-          currentBlock = new Div(debugGroup, { class: "capture_renderpass", style: "margin-top: 5px;" });
-
-          const header = new Div(currentBlock, { id: `RenderPass_${passIndex}`, class: "capture_renderpass_header", style: "display: none;" });
-          const headerIcon = new Span(header, { text: `-`, style: "margin-right: 10px; font-size: 12pt;"});
-          new Span(header, { text: `Render Pass ${passIndex}` });
-          const extra = new Span(header, { style: "margin-left: 10px;" });
-          const block = new Div(currentBlock, { class: "capture_renderpass_block" });
-          header.element.onclick = () => {
-            block.element.classList.toggle("collapsed");
-            if (block.element.classList.contains("collapsed")) {
-              headerIcon.text = "+";
-              extra.text = "...";
-            } else {
-              headerIcon.text = "-";
-              extra.text = "";
-            }
-          };
-          currentBlock = block;
-          currentBlock._passIndex = passIndex;
-        }
-      }
-    }
-
-    const cmdType = ["capture_command"];
-    if (method === "draw" || method === "drawIndexed" || method === "drawIndirect" || method === "drawIndexedIndirect" ||
-        method === "dispatchWorkgroups" || method == "dispatchWorkgroupsIndirect") {
-      cmdType.push("capture_drawcall");
-    }
-
-    const skipCommand = method === "pushDebugGroup" || method === "popDebugGroup";
-
-    if (!skipCommand) {
-      const cmd = createCommandWidget(currentBlock, commandIndex, command, cmdType);
-      if (!firstCommandWidget) {
-        firstCommandWidget = cmd;
-      }
-    }
-
-    if (method === "pushDebugGroup") {
-      const grpIndex = _debugGroupColors[nestedDebugGroup % 5];
-      const grpClass = ["capture_debugGroup", grpIndex[1]];
-      const hdrClass = ["capture_debugGroup_header", grpIndex[0]];
-
-      const header = new Div(debugGroup, { id: `DebugGroup_${debugGroupIndex}`, class: hdrClass });
-
-      const headerIcon = new Span(header, { text: `-`, style: "margin-right: 10px; font-size: 12pt;" });
-      new Span(header, { text: `${args[0]}` });
-      const extra = new Span(header, { style: "margin-left: 10px;" });
-
-      const grp = new Div(debugGroup, { class: grpClass });
-
-      nestedDebugGroup++;
-
-      debugGroupStack.push(grp);
-      debugGroupIndex++;
-      debugGroup = grp;
-      header.element.onclick = () => {
-        grp.element.classList.toggle("collapsed");
-        if (grp.element.classList.contains("collapsed")) {
-          headerIcon.text = "+";
-          extra.text = "...";
-        } else {
-          headerIcon.text = "-";
-          extra.text = "";
-        }
-      };
-      if (!currentBlock.children.length) {
-        currentBlock.remove();
-      }
-      currentBlock = new Div(debugGroup, { class: "capture_commandBlock" });
-    }
-
-    if (method == "popDebugGroup") {
-      nestedDebugGroup--;
-    }
-
-    if (method === "end") {
-      if (!currentBlock.children.length) {
-        currentBlock.remove();
-      }
-      currentBlock = new Div(debugGroup, { class: "capture_commandBlock" });
-    }
-
-    if (supportsRenderBundles && method === "finish" && command.object === currentBlock._object) {
-      if (!currentBlock.children.length) {
-        currentBlock.remove();
-      }
-      currentBlock = new Div(debugGroup, { class: "capture_commandBlock" });
-    }
-  }
-
-  if (adapter.autoSelectFirst && firstCommandWidget) {
-    firstCommandWidget.element.click();
-  }
-
-  return { frameContents, passEncoderCommands, firstCommandWidget };
+  return result;
 }

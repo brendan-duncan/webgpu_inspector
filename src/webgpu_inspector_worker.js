@@ -1,3 +1,5 @@
+import { encodeRelayedPayload } from "./utils/base64.js";
+
 export function webgpuInspectorWorker(worker) {
   if (worker.__webgpuInspector) {
     return;
@@ -19,6 +21,8 @@ export function webgpuInspectorWorker(worker) {
   worker.addEventListener("message", (event) => {
     // Forward messages from the worker to the page.
     if (event.data.__webgpuInspector) {
+      // Payload chunks from a worker arrive as raw bytes; encode them for the extension.
+      encodeRelayedPayload(event.data);
       window.dispatchEvent(new CustomEvent("__WebGPUInspector", { detail: event.data }));
     }
   });

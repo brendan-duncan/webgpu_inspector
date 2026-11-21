@@ -155,23 +155,6 @@ export class InspectorWindow extends Window {
       return;
     }
 
-    if (object.loadedImageDataChunks[mipLevel] === undefined) {
-      object.loadedImageDataChunks[mipLevel] = [];
-    }
-
-    if (object.loadedImageDataChunks[mipLevel].length != count) {
-      object.loadedImageDataChunks[mipLevel].length = count;
-      object.isImageDataLoaded[mipLevel] = false;
-    }
-
-    if (!(object.imageData[mipLevel] instanceof Uint8Array) || (object.imageData[mipLevel].length != size)) {
-      object.imageData[mipLevel] = new Uint8Array(size);
-      object.dataLoadTime = 0;
-      object._startTime = [];
-    }
-
-    object._startTime[index] = performance.now();
-
     let data;
     try {
       data = decodeBase64(chunk);
@@ -179,35 +162,112 @@ export class InspectorWindow extends Window {
       console.error("Error decoding texture chunk:", e);
       return;
     }
-
-    const t1 = object._startTime[index];
-    const t2 = performance.now();
-    object.dataLoadTime += (t2 - t1);
     this.onTextureDataChunkLoaded.emit(id, passId, mipLevel, offset, size, index, count, chunk);
-    object.loadedImageDataChunks[mipLevel][index] = 1;
-    try {
-      object.imageData[mipLevel].set(data, offset);
-    } catch (e) {
-      console.log("TEXTURE IMAGE DATA SET ERROR", id, passId, mipLevel, offset, data.length, object.imageData[mipLevel].length);
-      object.loadedImageDataChunks[mipLevel].length = 0;
-      object.isImageDataLoaded[mipLevel] = false;
-    }
 
-    let loaded = true;
-    for (let i = 0; i < count; ++i) {
-      if (!object.loadedImageDataChunks[mipLevel][i]) {
-        loaded = false;
-        break;
+    let bytes = null;
+    if (count === 1 && offset === 0 && data.length === size) {
+      bytes = data;
+    } else {
+      // Readbacks of one texture from several passes are sent chunk by chunk in
+      // separate tasks and can interleave, so assemble each (passId, mipLevel) apart.
+      const key = `${passId}:${mipLevel}`;
+      object._pendingImageData ??= new Map();
+      let pending = object._pendingImageData.get(key);
+      if (!pending || pending.bytes.length !== size || pending.loaded.length !== count) {
+        pending = { bytes: new Uint8Array(size), loaded: new Array(count).fill(false) };
+        object._pendingImageData.set(key, pending);
+        object.isImageDataLoaded[mipLevel] = false;
       }
+      if (offset + data.length > size) {
+        console.log("TEXTURE IMAGE DATA SET ERROR", id, passId, mipLevel, offset, data.length, size);
+        object._pendingImageData.delete(key);
+        return;
+      }
+      pending.bytes.set(data, offset);
+      pending.loaded[index] = true;
+      if (pending.loaded.indexOf(false) !== -1) {
+        return;
+      }
+      object._pendingImageData.delete(key);
+      bytes = pending.bytes;
     }
-    object.isImageDataLoaded[mipLevel] = loaded;
 
-    if (object.isImageDataLoaded[mipLevel]) {
-      object.loadedImageDataChunks[mipLevel].length = 0;
-      object.imageDataPending[mipLevel] = false;
-      object._layerRanges = null;
-      this._createTexture(object, passId, mipLevel);
+    // imageData is the texture's latest captured contents. A render pass
+    // attachment readback (passId >= 0) is also kept per pass, so the pass's
+    // thumbnail, attachment view and texture viewer show that pass's contents
+    // rather than whatever a later pass left in the texture.
+    object.imageData[mipLevel] = bytes;
+    object.isImageDataLoaded[mipLevel] = true;
+    object.imageDataPending[mipLevel] = false;
+    object._layerRanges = null;
+    if (passId >= 0) {
+      object.passImageData ??= new Map();
+      object.passImageData.set(passId, { mipLevel, bytes });
     }
+    this._createTexture(object, passId, mipLevel);
+  }
+
+  /**
+   * Create a GPU texture on the panel's device to hold a copy of a captured
+   * texture (depth formats are stored as r32float, multisampled ones resolved).
+   * @returns {GPUObjectRef}
+   */
+  _createCaptureGpuTexture(texture) {
+    const usage = texture.descriptor.usage;
+    const format = texture.descriptor.format;
+    const sampleCount = texture.descriptor.sampleCount;
+    const formatInfo = TextureFormatInfo[format];
+    const gpuFormat = formatInfo.isDepthStencil ? "r32float" : format;
+    texture.descriptor.format = gpuFormat;
+    texture.descriptor.usage = (usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+    texture.descriptor.sampleCount = 1;
+    try {
+      return new GPUObjectRef(this.device.createTexture(texture.descriptor));
+    } finally {
+      texture.descriptor.usage = usage;
+      texture.descriptor.format = format;
+      texture.descriptor.sampleCount = sampleCount;
+    }
+  }
+
+  _writeCaptureGpuTexture(texture, gpuTextureRef, data, mipLevel) {
+    const bytesPerRow = (texture.bytesPerRow) >> mipLevel;
+    const rowsPerImage = (texture.height) >> mipLevel;
+    const size = texture.getMipSize(mipLevel);
+    this.device.queue.writeTexture(
+      {
+        texture: gpuTextureRef.object,
+        mipLevel
+      },
+      data,
+      {
+        offset: 0,
+        bytesPerRow,
+        rowsPerImage
+      },
+      size);
+  }
+
+  /**
+   * Upload the per-pass contents of `texture` for render pass attachment
+   * `passId` into its own GPU texture (texture.passGpuTextures). Returns the
+   * GPUObjectRef, or null when there is no data for that pass.
+   */
+  createPassTexture(texture, passId) {
+    const entry = texture.passImageData?.get(passId);
+    if (!entry || !this.device) {
+      return null;
+    }
+    texture.passGpuTextures ??= new Map();
+    const previous = texture.passGpuTextures.get(passId);
+    if (previous) {
+      // A capture tab that showed the earlier contents holds its own reference.
+      previous.removeReference();
+    }
+    const ref = this._createCaptureGpuTexture(texture);
+    this._writeCaptureGpuTexture(texture, ref, entry.bytes, entry.mipLevel ?? 0);
+    texture.passGpuTextures.set(passId, ref);
+    return ref;
   }
 
   _createTexture(texture, passId, mipLevel) {
@@ -215,48 +275,14 @@ export class InspectorWindow extends Window {
       return;
     }
 
-    const usage = texture.descriptor.usage;
-    const format = texture.descriptor.format;
-    const sampleCount = texture.descriptor.sampleCount;
-    const formatInfo = TextureFormatInfo[format];
-
-    /*if (texture.gpuTexture) {
-      texture.gpuTexture.removeReference();
-    }*/
-
-    const gpuFormat = formatInfo.isDepthStencil ? "r32float" : format;
-    texture.descriptor.format = gpuFormat;
-    texture.descriptor.usage = (usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
-    texture.descriptor.sampleCount = 1;
-
-    const bytesPerRow = (texture.bytesPerRow) >> mipLevel;
-    const rowsPerImage = (texture.height) >> mipLevel;
-
     if (!texture.gpuTexture) {
-      const gpuTexture = this.device.createTexture(texture.descriptor);
-      texture.gpuTexture = new GPUObjectRef(gpuTexture);
+      texture.gpuTexture = this._createCaptureGpuTexture(texture);
     }
+    this._writeCaptureGpuTexture(texture, texture.gpuTexture, texture.imageData[mipLevel], mipLevel);
 
-    //const gpuTexture = this.device.createTexture(texture.descriptor);
-    //texture.gpuTexture = new GPUObjectRef(gpuTexture);
-    texture.descriptor.usage = usage;
-    texture.descriptor.format = format;
-    texture.descriptor.sampleCount = sampleCount;
-
-    const size = texture.getMipSize(mipLevel);
-   
-    this.device.queue.writeTexture(
-      {
-        texture: texture.gpuTexture.object,
-        mipLevel
-      },
-      texture.imageData[mipLevel],
-      {
-        offset: 0,
-        bytesPerRow,
-        rowsPerImage
-      },
-      size);
+    if (passId >= 0) {
+      this.createPassTexture(texture, passId);
+    }
 
     this.onTextureLoaded.emit(texture, passId);
   }

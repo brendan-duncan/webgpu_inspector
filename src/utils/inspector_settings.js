@@ -11,6 +11,7 @@
 
 const INSPECT_WORKERS_KEY = "webgpu_inspector_inspect_workers";
 const OBJECT_STACKTRACES_KEY = "webgpu_inspector_object_stacktraces";
+const LAZY_SAMPLED_TEXTURES_KEY = "webgpu_inspector_lazy_sampled_textures";
 
 /**
  * Whether the inspector should inject itself into Web Workers.
@@ -62,6 +63,34 @@ export function getObjectStacktraces() {
 export function setObjectStacktraces(enabled) {
   try {
     localStorage.setItem(OBJECT_STACKTRACES_KEY, enabled ? "true" : "false");
+  } catch (e) {
+    // localStorage may be unavailable; the setting just won't persist.
+  }
+}
+
+/**
+ * Whether a DevTools capture defers reading back static sampled textures (ones
+ * the frame only samples: not render/storage targets and not written in the
+ * frame) until the panel needs them. Defaults to true. Programmatic and plugin
+ * captures always read every texture back during the capture.
+ * @returns {boolean} True if sampled textures are loaded lazily
+ */
+export function getLazySampledTextures() {
+  try {
+    // Default on: only an explicit "false" disables it.
+    return localStorage.getItem(LAZY_SAMPLED_TEXTURES_KEY) !== "false";
+  } catch (e) {
+    return true;
+  }
+}
+
+/**
+ * Persist whether DevTools captures load sampled textures lazily.
+ * @param {boolean} enabled - True to defer static sampled texture readback
+ */
+export function setLazySampledTextures(enabled) {
+  try {
+    localStorage.setItem(LAZY_SAMPLED_TEXTURES_KEY, enabled ? "true" : "false");
   } catch (e) {
     // localStorage may be unavailable; the setting just won't persist.
   }

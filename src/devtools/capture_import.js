@@ -227,6 +227,20 @@ export async function importCaptureJson(data, database, idOffset, payloads, onPr
         obj.imageDataPending[mip.mipLevel] = false;
       }
     }
+    // Per-render-pass contents (captures that predate passData only have mipData).
+    if (Ctor === GPU.Texture && Array.isArray(rec.passData)) {
+      for (const entry of rec.passData) {
+        if (!entry || typeof entry.passId !== "number") {
+          continue;
+        }
+        const bytes = _payloadBytes(entry, payloads);
+        if (!bytes) {
+          continue;
+        }
+        obj.passImageData ??= new Map();
+        obj.passImageData.set(entry.passId, { mipLevel: entry.mipLevel ?? 0, bytes });
+      }
+    }
     // Bump well above zero so casual decrements don't sweep the object away
     // before the import tab is closed (the close handler does its own cleanup).
     obj._referenceCount = 1_000_000;

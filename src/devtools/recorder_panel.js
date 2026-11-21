@@ -12,7 +12,7 @@ import { RecorderData } from "./recorder_data.js";
 import { downloadBinaryRecording, downloadHtmlRecording } from "./recorder_export.js";
 import { NumberInput } from "./widget/number_input.js";
 import { TextInput } from "./widget/text_input.js";
-import { renderCommandList } from "./command_list_view.js";
+import { renderCommandList, ensureCommandWidget, hasCommandRow } from "./command_list_view.js";
 import { renderEditableArgumentsSection, renderCommandSummary } from "./command_args_view.js";
 
 // Preview modes for the recorder display.
@@ -421,6 +421,13 @@ export class RecorderPanel {
         command._toggleCheckboxes = undefined;
         self._renderedCommands.push(command);
       },
+      // Rows are built lazily (e.g. when a collapsed pass is expanded); bring each new row (or
+      // pass-header checkbox) up to date with the selection, disabled state and filter.
+      onCommandWidgetCreated: (command) => {
+        self._applySelectionStyle(command);
+        self._applyDisabledStyle(command);
+        self._applyVisibility(command);
+      },
       onSelectCommand: (command, commandIndex, widget, e) => {
         self._onCommandClicked(command, frameIndex, commandIndex, e);
       },
@@ -464,7 +471,7 @@ export class RecorderPanel {
       const hi = Math.max(this._selectAnchorIndex, idx);
       for (let k = lo; k <= hi; ++k) {
         const c = this._renderedCommands[k];
-        if (c && c.widget) {
+        if (c && hasCommandRow(c)) {
           this._selectedCommands.add(c);
         }
       }
@@ -505,14 +512,18 @@ export class RecorderPanel {
   // Reflect the current multi-selection onto the command-row widgets.
   _syncSelectionStyles() {
     for (const command of this._renderedCommands) {
-      if (!command.widget) {
-        continue;
-      }
-      if (this._selectedCommands.has(command)) {
-        command.widget.classList.add("capture_command_selected");
-      } else {
-        command.widget.classList.remove("capture_command_selected");
-      }
+      this._applySelectionStyle(command);
+    }
+  }
+
+  _applySelectionStyle(command) {
+    if (!command.widget) {
+      return;
+    }
+    if (this._selectedCommands.has(command)) {
+      command.widget.classList.add("capture_command_selected");
+    } else {
+      command.widget.classList.remove("capture_command_selected");
     }
   }
 
@@ -520,42 +531,50 @@ export class RecorderPanel {
   // Hide Disabled toggle. Called after edits so the list stays in sync without a full rebuild.
   _syncCommandStyles() {
     for (const command of this._renderedCommands) {
-      const widget = command.widget;
-      if (!widget) {
-        continue;
-      }
-      const explicit = !!command.disabled;
-      const implicit = !!command._implicit && !explicit;
-      // Explicitly-disabled rows are dimmed + struck through; implicitly-disabled rows (off because
-      // of a dependency) get a distinct lighter style.
-      widget.element.classList.toggle("capture_command_disabled", explicit);
-      widget.element.classList.toggle("capture_command_implicit_disabled", implicit);
-      // A command may have more than one checkbox (its row and, for a pass, its group header).
-      if (command._toggleCheckboxes) {
-        for (const checkbox of command._toggleCheckboxes) {
-          checkbox.checked = !explicit;
-          // Indeterminate marks "off because a dependency is disabled" rather than a direct toggle.
-          checkbox.indeterminate = implicit;
-        }
-      }
+      this._applyDisabledStyle(command);
     }
     this._updateCommandVisibility();
+  }
+
+  _applyDisabledStyle(command) {
+    const explicit = !!command.disabled;
+    const implicit = !!command._implicit && !explicit;
+    // Explicitly-disabled rows are dimmed + struck through; implicitly-disabled rows (off because
+    // of a dependency) get a distinct lighter style.
+    const widget = command.widget;
+    if (widget) {
+      widget.element.classList.toggle("capture_command_disabled", explicit);
+      widget.element.classList.toggle("capture_command_implicit_disabled", implicit);
+    }
+    // A command may have more than one checkbox (its row and, for a pass, its group header). A
+    // pass header can exist while its row hasn't been built yet.
+    if (command._toggleCheckboxes) {
+      for (const checkbox of command._toggleCheckboxes) {
+        checkbox.checked = !explicit;
+        // Indeterminate marks "off because a dependency is disabled" rather than a direct toggle.
+        checkbox.indeterminate = implicit;
+      }
+    }
   }
 
   // Show/hide command rows based on the active text filter and the Hide Disabled toggle. Hide
   // Disabled hides any effectively-disabled row (explicit or implicit).
   _updateCommandVisibility() {
-    const filter = this._filter || "";
     for (const command of this._renderedCommands) {
-      const widget = command.widget;
-      if (!widget) {
-        continue;
-      }
-      const matchesFilter = !filter || command.method.includes(filter);
-      const effectivelyDisabled = command.disabled || command._implicit;
-      const hidden = !matchesFilter || (effectivelyDisabled && this._hideDisabled);
-      widget.element.style.display = hidden ? "none" : "block";
+      this._applyVisibility(command);
     }
+  }
+
+  _applyVisibility(command) {
+    const widget = command.widget;
+    if (!widget) {
+      return;
+    }
+    const filter = this._filter || "";
+    const matchesFilter = !filter || command.method.includes(filter);
+    const effectivelyDisabled = command.disabled || command._implicit;
+    const hidden = !matchesFilter || (effectivelyDisabled && this._hideDisabled);
+    widget.element.style.display = hidden ? "none" : "block";
   }
 
   // Build and show the command-list right-click context menu (bulk enable/disable of the selection).
@@ -704,6 +723,15 @@ export class RecorderPanel {
 
   _filterCommands(filter) {
     this._filter = filter;
+    // Rows inside collapsed passes/groups are built lazily; build and expand around every match so
+    // the filter finds them.
+    if (filter) {
+      for (const command of this._renderedCommands) {
+        if (!command.widget && hasCommandRow(command) && command.method.includes(filter)) {
+          ensureCommandWidget(command);
+        }
+      }
+    }
     this._updateCommandVisibility();
   }
 }

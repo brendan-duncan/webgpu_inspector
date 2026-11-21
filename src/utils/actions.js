@@ -14,6 +14,10 @@ export const Actions = {
   CaptureTextureFrames: "webgpu_inspect_capture_texture_frames",
   CaptureTextureData: "webgpu_inspect_capture_texture_data",
   CaptureBufferData: "webgpu_inspect_capture_buffer_data",
+  // Page -> panel: one buffer-capture pool (the deduplicated buffer ranges of a pass) as a
+  // single payload, chunked at maxDataChunkSize, plus a range table mapping
+  // (commandId, entryIndex) to a byte range of the pool. See _sendBufferPool.
+  CaptureBufferPool: "webgpu_inspect_capture_buffer_pool",
   WriteBuffer: "wrebgpu_inspect_write_buffer",
   // Page -> panel: a buffer, texture or device was garbage collected without destroy(). { id }
   GarbageCollectedLeak: "webgpu_inspect_gc_leak",

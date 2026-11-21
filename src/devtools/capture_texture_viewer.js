@@ -100,6 +100,7 @@ export class CaptureTextureViewer extends Div {
      *   gpuTexture        - the GPU copy to display (defaults to
      *                       texture.gpuTexture)
      *   valuesAreCurrent  - texture.imageData reflects this pass's end state
+     *   passImageData     - this pass's own mip 0 readback (Uint8Array), if any
      *   capturePanel, database, commands
      *   onShowCommand(command)  - jump the capture tab to a command
      *   onDebugFragment(drawCommand, seed) - open the fragment debugger
@@ -114,6 +115,9 @@ export class CaptureTextureViewer extends Div {
         this.isDepth = !!options.isDepth;
         this.gpuTexture = options.gpuTexture ?? options.texture.gpuTexture;
         this.valuesAreCurrent = !!options.valuesAreCurrent;
+        // This pass's own readback of the texture (mip 0), when there is one; pixel
+        // values are read from it instead of texture.imageData (the latest state).
+        this.passImageData = options.passImageData ?? null;
         this.capturePanel = options.capturePanel;
         this.database = options.database;
         this.commands = options.commands;
@@ -373,6 +377,16 @@ export class CaptureTextureViewer extends Div {
     }
 
     _getPixel(x, y) {
+        if (this.passImageData) {
+            // Texture.getPixel reads this.imageData; point it at the pass's data.
+            const latest = this.texture.imageData;
+            this.texture.imageData = [this.passImageData];
+            try {
+                return this.texture.getPixel(x, y, 0, 0);
+            } finally {
+                this.texture.imageData = latest;
+            }
+        }
         if (!this.texture.isMipLevelLoaded(0)) {
             return null;
         }

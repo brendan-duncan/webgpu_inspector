@@ -82,6 +82,10 @@ export function stripHeavy(value) {
       out.mipData = value[key].map((m) => describePayloadRef(m || {}, { mipLevel: m && m.mipLevel }));
       continue;
     }
+    if (key === "passData" && Array.isArray(value[key])) {
+      out.passData = value[key].map((m) => describePayloadRef(m || {}, { passId: m && m.passId, mipLevel: m && m.mipLevel }));
+      continue;
+    }
     if (key === "bufferData" && Array.isArray(value[key])) {
       out.bufferData = value[key].map((e) => describePayloadRef(e || {}, { entryIndex: e && e.entryIndex }));
       continue;

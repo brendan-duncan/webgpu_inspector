@@ -30,14 +30,23 @@ const _hasOwn = Object.prototype.hasOwnProperty;
 class PayloadCollector {
   constructor() {
     this.payloads = []; // [{ id, typedArray, bytes: Uint8Array }]
+    // bytes -> payload id. Commands that bound the same buffer range share one
+    // Uint8Array (see applyBufferPool), and a texture's latest data is the same
+    // array as its last pass's data, so each is written to the file once and the
+    // references share its id.
+    this._ids = new Map();
   }
 
   // `length` is the element count of the original view; `bytes` is the captured
   // byte slice; `originalByteLength` (optional) is the true length when the
   // capture cap truncated the data. Returns the metadata reference.
   add(typedArray, length, bytes, originalByteLength) {
-    const id = this.payloads.length;
-    this.payloads.push({ id, typedArray, bytes });
+    let id = this._ids.get(bytes);
+    if (id === undefined || this.payloads[id].typedArray !== typedArray) {
+      id = this.payloads.length;
+      this.payloads.push({ id, typedArray, bytes });
+      this._ids.set(bytes, id);
+    }
     const ref = {
       __payloadId: id,
       __typedArray: typedArray,
@@ -54,6 +63,38 @@ class PayloadCollector {
 // A payload chunk arrives either as raw bytes (the inspector feeding this store
 // directly, with no extension present) or as the base64 string the extension's
 // message pipe requires. Returns a Uint8Array, or null if the chunk is unusable.
+/**
+ * Apply a CaptureBufferPool's range table: point each (commandId, entryIndex) at
+ * its bytes in the pool. Ranges with the same offset and size get the same
+ * Uint8Array (a view into `pool`), so identical ranges bound by several commands
+ * share memory. Nothing mutates captured buffer data afterward.
+ * @param {Uint8Array} pool - The complete pool bytes.
+ * @param {number[]} ranges - Flat [commandId, entryIndex, offset, size, originalSize] records.
+ * @param {function(number, number, Uint8Array, number):void} assign -
+ *   Called with (commandId, entryIndex, bytes, originalSize) per record.
+ */
+export function applyBufferPool(pool, ranges, assign) {
+  if (!pool || !Array.isArray(ranges)) {
+    return;
+  }
+  let views = null;
+  for (let i = 0; i + 4 < ranges.length; i += 5) {
+    const offset = ranges[i + 2];
+    const size = ranges[i + 3];
+    if (!(offset >= 0) || !(size >= 0) || offset + size > pool.length) {
+      continue;
+    }
+    const key = `${offset}:${size}`;
+    views ??= new Map();
+    let view = views.get(key);
+    if (view === undefined) {
+      view = pool.subarray(offset, offset + size);
+      views.set(key, view);
+    }
+    assign(ranges[i], ranges[i + 1], view, ranges[i + 4] || 0);
+  }
+}
+
 function _chunkBytes(message) {
   const chunk = message.chunk;
   if (chunk instanceof Uint8Array) {
@@ -112,6 +153,7 @@ export class LocalCaptureStore {
     this._currentSlot = null;
     this._firstFrame = null;
     this._pendingBufferData.clear();
+    this._pendingPools = null;
     this._timestampBytes = null;
     this._timestampChunksRemaining = 0;
     this._captureSerial = null;
@@ -127,10 +169,15 @@ export class LocalCaptureStore {
     this._currentSlot = null;
     this._firstFrame = null;
     this._pendingBufferData.clear();
+    this._pendingPools = null;
     this._timestampBytes = null;
     this._timestampChunksRemaining = 0;
     this._captureSerial = null;
     this._pendingTimestamps.clear();
+    // Per-pass render target contents belong to the saved capture's passes.
+    this._objects.forEach((rec) => {
+      rec.passImageData = null;
+    });
   }
 
   processMessage(message) {
@@ -178,6 +225,9 @@ export class LocalCaptureStore {
         break;
       case Actions.CaptureBufferData:
         this._handleCaptureBufferData(message);
+        break;
+      case Actions.CaptureBufferPool:
+        this._handleCaptureBufferPool(message);
         break;
       case Actions.CaptureTextureData:
         this._handleCaptureTextureData(message);
@@ -310,7 +360,72 @@ export class LocalCaptureStore {
     this._applyBufferDataChunk(cmd, message);
   }
 
+  // A buffer pool: the inspector hands this store the whole pool in one message
+  // (offset 0, count 1); a chunked pool from elsewhere is reassembled first.
+  _handleCaptureBufferPool(message) {
+    let pool;
+    if (message.count === 1 && message.offset === 0) {
+      pool = _chunkBytes(message);
+      if (!pool || pool.length !== message.size) {
+        return;
+      }
+    } else {
+      this._pendingPools ??= new Map();
+      let pending = this._pendingPools.get(message.poolId);
+      if (!pending) {
+        pending = { bytes: new Uint8Array(message.size), remaining: message.count };
+        this._pendingPools.set(message.poolId, pending);
+      }
+      const chunk = _chunkBytes(message);
+      if (chunk && message.offset + chunk.length <= pending.bytes.length) {
+        pending.bytes.set(chunk, message.offset);
+      }
+      if (--pending.remaining > 0) {
+        return;
+      }
+      this._pendingPools.delete(message.poolId);
+      pool = pending.bytes;
+    }
+    applyBufferPool(pool, message.ranges, (commandId, entryIndex, bytes, originalSize) => {
+      const record = { commandId, entryIndex, bytes, originalSize };
+      const cmd = this._commandsById.get(commandId);
+      if (!cmd) {
+        let bucket = this._pendingBufferData.get(commandId);
+        if (!bucket) {
+          bucket = [];
+          this._pendingBufferData.set(commandId, bucket);
+        }
+        bucket.push(record);
+        return;
+      }
+      this._applyBufferRange(cmd, record);
+    });
+  }
+
+  // Store a complete captured range (from a buffer pool) on its command.
+  _applyBufferRange(cmd, { entryIndex, bytes, originalSize }) {
+    if (!cmd.bufferData) {
+      cmd.bufferData = [];
+    }
+    if (!cmd.isBufferDataLoaded) {
+      cmd.isBufferDataLoaded = [];
+    }
+    if (originalSize > 0) {
+      if (!cmd.bufferOriginalSize) {
+        cmd.bufferOriginalSize = [];
+      }
+      cmd.bufferOriginalSize[entryIndex] = originalSize;
+    }
+    cmd.bufferData[entryIndex] = bytes;
+    cmd.isBufferDataLoaded[entryIndex] = true;
+  }
+
   _applyBufferDataChunk(cmd, message) {
+    if (message.bytes) {
+      // A parked pool range (see _handleCaptureBufferPool).
+      this._applyBufferRange(cmd, message);
+      return;
+    }
     const entryIndex = message.entryIndex | 0;
     if (!cmd.bufferData) {
       cmd.bufferData = [];
@@ -410,25 +525,45 @@ export class LocalCaptureStore {
       return;
     }
     const mipLevel = message.mipLevel ?? 0;
-    if (!(obj.imageData[mipLevel] instanceof Uint8Array) ||
-        obj.imageData[mipLevel].length !== message.size) {
-      obj.imageData[mipLevel] = new Uint8Array(message.size);
-      obj._loadedImageChunks[mipLevel] = new Array(message.count);
-    }
+    const passId = message.passId ?? -1;
     const chunk = _chunkBytes(message);
     if (!chunk) {
       return;
     }
-    obj.imageData[mipLevel].set(chunk, message.offset);
-    obj._loadedImageChunks[mipLevel][message.index] = true;
-    let loaded = true;
-    for (let i = 0; i < message.count; ++i) {
-      if (!obj._loadedImageChunks[mipLevel][i]) {
-        loaded = false;
-        break;
+    let data;
+    if (message.count === 1 && message.offset === 0 && chunk.length === message.size) {
+      // The whole readback in one message (the inspector feeds this store that
+      // way): keep the inspector's own copy instead of copying it again.
+      data = chunk;
+    } else {
+      // Chunks of different readbacks of one texture (several passes) can
+      // interleave, so assemble each (passId, mipLevel) separately.
+      const key = `${passId}:${mipLevel}`;
+      obj._pendingImageData ??= new Map();
+      let pending = obj._pendingImageData.get(key);
+      if (!pending || pending.bytes.length !== message.size) {
+        pending = { bytes: new Uint8Array(message.size), loaded: new Array(message.count) };
+        obj._pendingImageData.set(key, pending);
       }
+      pending.bytes.set(chunk, message.offset);
+      pending.loaded[message.index] = true;
+      for (let i = 0; i < message.count; ++i) {
+        if (!pending.loaded[i]) {
+          return;
+        }
+      }
+      obj._pendingImageData.delete(key);
+      data = pending.bytes;
     }
-    obj.isImageDataLoaded[mipLevel] = loaded;
+    // imageData holds the texture's latest captured contents; a render pass
+    // attachment readback (passId >= 0) is also kept per pass, so each pass's
+    // render target keeps its own contents.
+    obj.imageData[mipLevel] = data;
+    obj.isImageDataLoaded[mipLevel] = true;
+    if (passId >= 0) {
+      obj.passImageData ??= new Map();
+      obj.passImageData.set(passId, { mipLevel, bytes: data });
+    }
   }
 
   // --- Serialization (mirrors src/devtools/capture_export.js) ---
@@ -572,6 +707,10 @@ export class LocalCaptureStore {
       if (mipData.length) {
         out.mipData = mipData;
       }
+      const passData = serializeTexturePassData(rec.passImageData, collector);
+      if (passData) {
+        out.passData = passData;
+      }
     }
     if (rec.type === "TextureView" && rec.parent != null) {
       out.texture = this._objectRef(rec.parent);
@@ -673,6 +812,34 @@ export function* captureStreamLines(stream) {
 // skips base64 entirely.
 export function captureStreamToLines(stream) {
   return [...captureStreamLines(stream)];
+}
+
+/**
+ * Serialize a texture's per-render-pass readbacks (Map<passId, {mipLevel, bytes}>)
+ * as `passData` records: { passId, mipLevel, byteLength, ...payload ref }. passId
+ * is renderPassIndex * 10 + attachment slot (color index, or 9 for depth-stencil).
+ * Loaders that predate passData ignore it and use mipData (the latest contents).
+ * @returns {Array|null}
+ */
+export function serializeTexturePassData(passImageData, collector) {
+  if (!(passImageData instanceof Map) || passImageData.size === 0) {
+    return null;
+  }
+  const passData = [];
+  for (const [passId, entry] of passImageData) {
+    const bytes = entry?.bytes;
+    if (!(bytes instanceof Uint8Array)) {
+      continue;
+    }
+    passData.push({
+      passId,
+      mipLevel: entry.mipLevel ?? 0,
+      byteLength: bytes.length,
+      ...collector.add("Uint8Array", bytes.length, bytes)
+    });
+  }
+  passData.sort((a, b) => a.passId - b.passId);
+  return passData.length ? passData : null;
 }
 
 function _textureDims(descriptor) {

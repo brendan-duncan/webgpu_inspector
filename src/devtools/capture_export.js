@@ -1,4 +1,4 @@
-import { captureStreamToLines } from "../utils/local_capture.js";
+import { captureStreamToLines, serializeTexturePassData } from "../utils/local_capture.js";
 import { encodeCaptureBinaryParts } from "../utils/capture_binary.js";
 import { Texture } from "./gpu_objects/texture.js";
 import { TextureView } from "./gpu_objects/texture_view.js";
@@ -16,11 +16,19 @@ const SCHEMA_VERSION = "1.1";
 class PayloadCollector {
   constructor() {
     this.payloads = []; // [{ id, typedArray, bytes }]
+    // bytes -> payload id: a Uint8Array shared by several references (buffer
+    // ranges bound by several commands, a texture's latest and per-pass data) is
+    // stored once.
+    this._ids = new Map();
   }
 
   add(typedArray, length, bytes) {
-    const id = this.payloads.length;
-    this.payloads.push({ id, typedArray, bytes });
+    let id = this._ids.get(bytes);
+    if (id === undefined || this.payloads[id].typedArray !== typedArray) {
+      id = this.payloads.length;
+      this.payloads.push({ id, typedArray, bytes });
+      this._ids.set(bytes, id);
+    }
     return {
       __payloadId: id,
       __typedArray: typedArray,
@@ -162,6 +170,11 @@ function _serializeObject(obj, database, collector) {
     }
     if (mipData.length) {
       record.mipData = mipData;
+    }
+    // Each render pass's own contents of this texture, when it was a pass attachment.
+    const passData = serializeTexturePassData(obj.passImageData, collector);
+    if (passData) {
+      record.passData = passData;
     }
   }
   if (obj instanceof TextureView && obj.texture != null) {

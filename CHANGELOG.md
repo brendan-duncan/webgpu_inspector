@@ -27,6 +27,14 @@
 * Worker frame times no longer mix into the main thread's frame rate.
 * The Inspect panel applies object list and frame-stat updates once per animation frame, and skips that work while hidden.
 * Fixed setBindGroup(index, null) throwing during a capture.
+* Frame captures send much less data: a buffer range bound by many draws in a pass is captured and saved once, and each pass's buffers arrive as one message instead of one per binding.
+* Fixed render pass thumbnails, attachment views, pixel values and saved captures showing a render target's final contents for every pass. Each pass now keeps its own contents, including depth.
+* A sampled texture is no longer read back again when an earlier pass already captured the same contents.
+* Added a Lazy Load Sampled Textures capture setting, on by default. Textures the frame only samples are loaded when first viewed instead of during the capture.
+* Large frame captures open much faster: a pass's or debug group's commands are built when it is expanded, and big passes start collapsed in large frames.
+* Captures from workers transfer raw bytes to the page instead of base64-encoding them in the worker, and large readbacks are sent across several tasks so the page doesn't stall.
+* Fixed buffer data that arrived before its commands being attached to the wrong command, or building up across captures.
+* Fixed saving a capture hanging for 30 seconds after a failed readback.
 
 ## v1.8.0
 

@@ -45,11 +45,16 @@ import { captureToText, downloadCapture } from "./capture_export.js";
 import { isCaptureBinary, decodeCaptureBinary } from "../utils/capture_binary.js";
 import { importCaptureJson, parseCaptureText } from "./capture_import.js";
 import { putCaptureHandoff } from "../utils/capture_handoff.js";
-import { getInspectWorkers, getObjectStacktraces } from "../utils/inspector_settings.js";
+import { getInspectWorkers, getObjectStacktraces, getLazySampledTextures, setLazySampledTextures } from "../utils/inspector_settings.js";
 import { commandArgs, processCommandArgs, renderArgumentsSection, renderCommandSummary } from "./command_args_view.js";
-import { renderCommandList } from "./command_list_view.js";
+import { renderCommandList, ensureCommandWidget, hasCommandRow } from "./command_list_view.js";
 
 const _inspectButtonStyle = "btn btn-info";
+
+// Slot of a render pass's depth-stencil attachment in its passId range
+// (renderPassIndex * 10 + slot); color attachments use their index. Must match
+// depthAttachmentSlot in src/webgpu_inspector.js.
+const DEPTH_ATTACHMENT_SLOT = 9;
 
 // Resolve after the browser has painted a frame. Double-rAF: the first
 // callback runs before the paint, the second after it, so a status-label
@@ -144,7 +149,7 @@ export class CapturePanel {
       if (!state) {
         return;
       }
-      Promise.resolve()
+      self._loadDeferredTextures(state)
         .then(() => downloadCapture(
           state.frame,
           state.commands,
@@ -345,6 +350,10 @@ export class CapturePanel {
           self._captureData.captureBufferData(message);
           break;
         }
+        case Actions.CaptureBufferPool: {
+          self._captureData.captureBufferPool(message);
+          break;
+        }
       }
     });
   }
@@ -393,8 +402,36 @@ export class CapturePanel {
    * Updates the capture status display.
    */
   _updateCaptureStatus() {
-    let text = this._captureData?.getCaptureStatus() ?? "";
-    this._captureStatus.text = text;
+    // Called for every arriving data chunk; write the DOM at most once per frame.
+    if (this._captureStatusScheduled) {
+      return;
+    }
+    this._captureStatusScheduled = true;
+    requestAnimationFrame(() => {
+      this._captureStatusScheduled = false;
+      const text = this._captureData?.getCaptureStatus() ?? "";
+      if (this._captureStatus.text !== text) {
+        this._captureStatus.text = text;
+      }
+    });
+  }
+
+  /**
+   * Re-show the selected command's info pane once per frame, after texture data
+   * arrives (its texture previews may have been waiting on that data).
+   */
+  _scheduleSelectedCommandRefresh() {
+    if (this._selectedCommandRefreshScheduled) {
+      return;
+    }
+    this._selectedCommandRefreshScheduled = true;
+    requestAnimationFrame(() => {
+      this._selectedCommandRefreshScheduled = false;
+      const liveState = this._liveTabState;
+      if (liveState && liveState === this._activeTabState && this._lastSelectedCommand) {
+        this._lastSelectedCommand.element.click();
+      }
+    });
   }
 
   /**
@@ -436,6 +473,18 @@ export class CapturePanel {
    * @param {Array} commands - Array of captured commands.
    */
   _filterCommands(filter, commands) {
+    // Rows inside collapsed passes/groups are built lazily; build and expand around every match so
+    // the filter finds them. Rows built later get the filter applied by onCommandWidgetCreated.
+    if (filter) {
+      for (const command of commands) {
+        if (!command) {
+          break;
+        }
+        if (!command.widget && hasCommandRow(command) && command.method.includes(filter)) {
+          ensureCommandWidget(command);
+        }
+      }
+    }
     for (let commandIndex = 0, numCommands = commands.length; commandIndex < numCommands; ++commandIndex) {
       const command = commands[commandIndex];
       if (!command) {
@@ -567,6 +616,7 @@ export class CapturePanel {
     const filterArea = new Div(_frameContents, { class: "capture_filterArea" });
     new Span(filterArea, { text: "Filter: ", style: "margin-right: 5px;" });
     this.filterEdit = new TextInput(filterArea, { style: "width: 200px;", placeholder: "Filter", onEdit: (value) => {
+      state.commandFilter = value;
       self._filterCommands(value, commands);
     } });
     this._buildReportsMenu(filterArea, state, commands, commandInfoContents);
@@ -628,6 +678,21 @@ export class CapturePanel {
       onCommandRendered: (command) => {
         this._captureObjectsFromArgs(command.args);
         this.statistics.updateStats(this.database, command);
+      },
+      // Rows are built lazily (e.g. when a collapsed pass is expanded): apply the active filter and
+      // any frame-issue marker to each new row.
+      onCommandWidgetCreated: (command) => {
+        const widget = command.widget;
+        if (!widget) {
+          return;
+        }
+        if (state.commandFilter) {
+          widget.element.style.display = command.method.includes(state.commandFilter) ? "block" : "none";
+        }
+        const issues = state.frameIssues?.byCommand?.get(command);
+        if (issues) {
+          markCommandIssues(new Map([[command, issues]]), () => this._showFrameIssues(state));
+        }
       },
       onSelectCommand: (command, commandIndex, cmd) => {
         this._lastSelectedCommand = cmd;
@@ -731,6 +796,17 @@ export class CapturePanel {
       maxTextureSizeInput.disabled = !value;
     });
 
+    // Static sampled textures (ones the frame can't write) are read back only when a
+    // view needs them, instead of every one being read back during the capture.
+    this.lazySampledTextures = getLazySampledTextures();
+    const lazyTexturesBtn = new Checkbox(row(), { value: this.lazySampledTextures,
+      title: "Read back textures the frame only samples (not render or storage targets, not written in the frame) when they're first viewed, instead of during the capture",
+      label: "Lazy Load Sampled Textures" });
+    lazyTexturesBtn.input.onChange.addListener((value) => {
+      this.lazySampledTextures = value;
+      setLazySampledTextures(value);
+    });
+
     // Stacktraces per recorded command are useful but can dominate the payload size
     // when a frame contains thousands of commands. Off by default; opt in here.
     this.captureStacktraces = false;
@@ -827,6 +903,7 @@ export class CapturePanel {
         maxTextureSize,
         frame,
         captureStacktraces: this.captureStacktraces,
+        lazySampledTextures: this.lazySampledTextures,
         captureTimestamps: this.captureTimestamps,
         inspectWorkers: getInspectWorkers(),
         objectStacktraces: getObjectStacktraces(),
@@ -977,6 +1054,7 @@ export class CapturePanel {
     this._showLoadingOverlay("Compile & Replay…");
     let result;
     try {
+      await this._loadDeferredTextures(state);
       result = await compileAndReplay({
         device,
         database: this.database,
@@ -1209,7 +1287,8 @@ export class CapturePanel {
    * same code path as loading a saved JSON file so the new tab is fully
    * independent of the source.
    */
-  _reopenCaptureInNewTab(state) {
+  async _reopenCaptureInNewTab(state) {
+    await this._loadDeferredTextures(state);
     let text;
     try {
       text = this._captureStateToJson(state);
@@ -1230,6 +1309,7 @@ export class CapturePanel {
    * localStorage's ~5MB-per-origin cap.
    */
   async _reopenCaptureInNewWindow(state) {
+    await this._loadDeferredTextures(state);
     let text;
     try {
       text = this._captureStateToJson(state);
@@ -1488,7 +1568,7 @@ export class CapturePanel {
    * @returns {HTMLElement} The created container element.
    */
   _createTextureWidget(parent, texture, passId, size, style) {
-    const gpuTexture = this._gpuTextureMap.get(passId) ?? texture.gpuTexture;
+    const gpuTexture = this._getPassGpuTexture(texture, passId);
 
     // Only supportting 2d previews for now
     if (texture.dimension !== "2d") {
@@ -1604,7 +1684,7 @@ export class CapturePanel {
             title: "Open the attachment in the capture texture viewer: pick a pixel to trace every draw that touched it, or step through the draws with per-draw overlays", callback: () => {
             self._showTextureViewer(texture, renderPassIndex, 0, true);
           } });
-          this._createTextureWidget(depthStencilAttachmentGrp.body, texture, -1, this._clampedTextureWidth(texture), "margin-left: 20px; margin-top: 10px;");
+          this._createTextureWidget(depthStencilAttachmentGrp.body, texture, this._getPassId(renderPassIndex, DEPTH_ATTACHMENT_SLOT), this._clampedTextureWidth(texture), "margin-left: 20px; margin-top: 10px;");
         } else {
           const depthStencilAttachmentGrp = new collapsible(commandInfo, { label: `Depth-Stencil Attachment: ${texture?.format ?? "<unknown format>"} ${texture.resolutionString}` });
           new Button(depthStencilAttachmentGrp.body, { label: "Inspect", class: _inspectButtonStyle, callback: () => {
@@ -2493,6 +2573,10 @@ export class CapturePanel {
               if (texture.gpuTexture) {
                 const w = Math.max(Math.min(texture.width, texture.height, 256), 64);
                 this._createTextureWidget(resourceGrp.body, texture, -1, w, "margin-left: 20px; margin-top: 10px; margin-bottom: 10px;");
+              } else {
+                // Not read back during the capture (e.g. a lazily loaded sampled
+                // texture); the pane refreshes when it arrives.
+                this.database.requestTextureData(texture, 0);
               }
             }
           } else {
@@ -2563,7 +2647,7 @@ export class CapturePanel {
               for (const cmd of affectedByCommands) {
                 const li = new Widget("li", ul, { text: `${cmd.id}: ${cmd.method}` });
                 li.element.onclick = () => {
-                  cmd.widget.element.click();
+                  ensureCommandWidget(cmd)?.element.click();
                 };
               }
             }
@@ -2719,6 +2803,8 @@ export class CapturePanel {
    */
   _showFrameFlameGraph(commands) {
     const self = this;
+    // The report replays the frame, sampling its textures.
+    this._prefetchDeferredTextures(this._activeTabState);
     const panel = buildFrameFlameGraph({
       commands,
       getObject: (id) => self._getObject(id),
@@ -2754,6 +2840,8 @@ export class CapturePanel {
 
   /** Opens the GPU Bottlenecks report as a capture tab. */
   _showBottlenecks(state) {
+    // The report replays the frame, sampling its textures.
+    this._prefetchDeferredTextures(state);
     const panel = buildBottleneckView({
       commands: state.commands,
       database: this.database,
@@ -2837,7 +2925,7 @@ export class CapturePanel {
    * @param {Object} command - The command record.
    */
   _selectCommand(state, command) {
-    const row = command?.widget?.element;
+    const row = ensureCommandWidget(command)?.element;
     if (!row) {
       return;
     }
@@ -2868,6 +2956,8 @@ export class CapturePanel {
    * @param {Object} command
    */
   _jumpToCommand(command) {
+    // Build (and expand) the pass/group around the command; rows are built lazily.
+    ensureCommandWidget(command);
     const headerSpan = command?.header;
     const element = headerSpan?.element ?? command?.widget?.element;
     if (!element) {
@@ -3018,7 +3108,8 @@ export class CapturePanel {
     // vertex shader on the CPU interpreter to rasterize the picked pixel), so
     // show a busy overlay and defer the construction to let it paint.
     const hideBusy = this._showBusyOverlay(`Starting the ${label.toLowerCase()} shader debugger…`);
-    setTimeout(() => {
+    // The debugger samples the draw's textures on the CPU from their captured data.
+    this._loadDeferredTextures(this._activeTabState).then(() => {
       try {
         const editor = new ShaderDebugger(parentCommand, entry, this._captureData, this.database, this, { style: "overflow: clip;", stage, ...(seed ?? {}) });
         this._captureTab.addTab(`${label} Module ID:${moduleId}: ${entry}`, editor);
@@ -3028,7 +3119,7 @@ export class CapturePanel {
       } finally {
         hideBusy();
       }
-    }, 10);
+    });
   }
 
   /**
@@ -3085,12 +3176,15 @@ export class CapturePanel {
    * @param {boolean} isDepth - The depth-stencil attachment.
    */
   _showTextureViewer(texture, passIndex, slot, isDepth) {
+    // Pixel history and the draw overlays replay draws that sample textures.
+    this._prefetchDeferredTextures(this._activeTabState);
     const attachmentLabel = isDepth ? "Depth-Stencil" : `Color Attachment ${slot}`;
 
-    // The GPU copy to display: the per-pass entry when one was registered,
+    // The GPU copy to display: this pass's own contents when they were captured,
     // else the texture's own GPU copy (its latest captured state).
-    const passId = isDepth ? -1 : this._getPassId(passIndex, slot);
-    const gpuTexture = this._gpuTextureMap.get(passId) ?? texture.gpuTexture;
+    const passId = this._getPassId(passIndex, isDepth ? DEPTH_ATTACHMENT_SLOT : slot);
+    const gpuTexture = this._getPassGpuTexture(texture, passId);
+    const passImageData = texture.passImageData?.get(passId)?.bytes ?? null;
 
     // Pixel values (hover readout, history cross-check) can only be read from
     // texture.imageData, which holds the texture's most recently captured
@@ -3119,7 +3213,9 @@ export class CapturePanel {
       attachmentLabel,
       isDepth,
       gpuTexture,
-      valuesAreCurrent: lastWritingPass === passIndex,
+      // Pixel values come from this pass's own readback when there is one.
+      passImageData,
+      valuesAreCurrent: !!passImageData || lastWritingPass === passIndex,
       capturePanel: this,
       database: this.database,
       commands: this._captureCommands,
@@ -3127,9 +3223,10 @@ export class CapturePanel {
         if (tabState?.captureContents) {
           this._captureTab.setActivePanel(tabState.captureContents);
         }
-        if (command.widget?.element) {
-          command.widget.element.click();
-          command.widget.element.scrollIntoView({ block: "center" });
+        const widget = ensureCommandWidget(command);
+        if (widget?.element) {
+          widget.element.click();
+          widget.element.scrollIntoView({ block: "center" });
         }
       },
       onDebugFragment: (drawCommand, seed) => {
@@ -3646,7 +3743,7 @@ export class CapturePanel {
           if (texture.gpuTexture) {
             const canvasDiv = new Div(outputGrp.body);
             new Div(canvasDiv, { text: `DepthStencil Texture: ${texture.idName} ${texture.format} ${texture.resolutionString}` });
-            this._createTextureWidget(canvasDiv, texture, -1, this._clampedTextureWidth(texture), "margin-left: 20px; margin-top: 10px;");
+            this._createTextureWidget(canvasDiv, texture, this._getPassId(renderPassIndex, DEPTH_ATTACHMENT_SLOT), this._clampedTextureWidth(texture), "margin-left: 20px; margin-top: 10px;");
           } else {
             new Div(outputGrp.body, { text: `DepthStencil Texture: ${texture.idName} ${texture.format} ${texture.resolutionString}` });
             this.database.requestTextureData(texture);
@@ -4208,6 +4305,8 @@ export class CapturePanel {
    * Shared by the Frame Stats Pass Timings list and the TimelineWidget.
    */
   _jumpToPass(command) {
+    // Build (and expand) the pass and any debug groups around it; rows are built lazily.
+    ensureCommandWidget(command);
     const headerSpan = command.header;
     if (!headerSpan?.element) { return; }
     const headerDiv = headerSpan.element.parentElement;
@@ -4337,6 +4436,92 @@ export class CapturePanel {
   }
 
   /**
+   * The GPU copy of `texture` to display for render pass attachment `passId`:
+   * the copy the active capture tab registered for that pass, else the pass's
+   * own contents (texture.passGpuTextures), else the texture's latest contents.
+   * @returns {GPUObjectRef|null}
+   */
+  /**
+   * Textures of a live capture whose readback the page deferred (static sampled
+   * textures, see the "Lazy Load Sampled Textures" setting) and that haven't been
+   * loaded yet.
+   * @param {Object} state - Capture tab state.
+   * @returns {Texture[]}
+   */
+  _pendingDeferredTextures(state) {
+    const ids = state?.captureData?.deferredTextures;
+    if (!ids || ids.size === 0) {
+      return [];
+    }
+    const textures = [];
+    for (const id of ids) {
+      const texture = this.database.getObject(id);
+      if (!(texture instanceof Texture)) {
+        ids.delete(id);
+        continue;
+      }
+      if (texture.isImageDataLoaded[0] && texture.imageData[0]) {
+        ids.delete(id);
+        continue;
+      }
+      textures.push(texture);
+    }
+    return textures;
+  }
+
+  /**
+   * Request every deferred texture of a capture that hasn't been loaded yet,
+   * without waiting for them.
+   * @param {Object} state - Capture tab state.
+   */
+  _prefetchDeferredTextures(state) {
+    for (const texture of this._pendingDeferredTextures(state)) {
+      this.database.requestTextureData(texture, 0);
+    }
+  }
+
+  /**
+   * Load every deferred texture of a capture (see _pendingDeferredTextures) before
+   * something that needs all of the frame's texture data runs: Save Capture, the
+   * shader debugger, frame replays. Resolves when they've arrived, or after a
+   * timeout (a texture the page has since destroyed never arrives).
+   * @param {Object} state - Capture tab state.
+   * @returns {Promise<void>}
+   */
+  _loadDeferredTextures(state) {
+    const textures = this._pendingDeferredTextures(state);
+    if (textures.length === 0) {
+      return Promise.resolve();
+    }
+    const waiting = new Set(textures);
+    return new Promise((resolve) => {
+      let timer = 0;
+      const done = () => {
+        clearTimeout(timer);
+        this.window.onTextureLoaded.disconnect(onLoaded);
+        resolve();
+      };
+      const onLoaded = (texture) => {
+        if (waiting.delete(texture) && waiting.size === 0) {
+          done();
+        }
+      };
+      this.window.onTextureLoaded.addListener(onLoaded);
+      timer = setTimeout(() => {
+        console.warn(`[webgpu-inspector] ${waiting.size} deferred texture(s) did not load.`);
+        done();
+      }, 15000);
+      for (const texture of textures) {
+        this.database.requestTextureData(texture, 0);
+      }
+    });
+  }
+
+  _getPassGpuTexture(texture, passId) {
+    return this._gpuTextureMap.get(passId) ?? texture.passGpuTextures?.get(passId) ?? texture.gpuTexture;
+  }
+
+  /**
    * Gets the canvas for a given pass ID.
    * @param {number} passId - The pass ID.
    * @returns {Object|null} The canvas widget or null.
@@ -4365,9 +4550,10 @@ export class CapturePanel {
     this._captureData.captureTextureLoaded();
 
     // Only refresh the command-info pane if the active tab is the live one;
-    // otherwise we'd churn another tab the user is looking at.
+    // otherwise we'd churn another tab the user is looking at. Coalesced: a capture
+    // delivers many textures, and each refresh rebuilds the whole pane.
     if (liveState === this._activeTabState && this._lastSelectedCommand) {
-      this._lastSelectedCommand.element.click();
+      this._scheduleSelectedCommandRefresh();
     }
 
     this._updateCaptureStatus();
@@ -4421,7 +4607,8 @@ export class CapturePanel {
       frameImageList[passId] = passFrame;
     }
 
-    new Div(passFrame, { text: `Render Pass ${passIndex} ${`Attachment ${attachment}`}`, class: "text-secondary mb-sm" });
+    const attachmentLabel = attachment === DEPTH_ATTACHMENT_SLOT ? "Depth-Stencil" : `Attachment ${attachment}`;
+    new Div(passFrame, { text: `Render Pass ${passIndex} ${attachmentLabel}`, class: "text-secondary mb-sm" });
     const textureId = texture.id < 0 ? "CANVAS" : texture.id;
     new Div(passFrame, { text: `${texture.name} ID:${textureId}`, class: "text-secondary mb-md" });
     new Div(passFrame, { text: `${texture.format} ${texture.resolutionString}`, class: "text-secondary mb-md font-sm" });
@@ -4432,16 +4619,29 @@ export class CapturePanel {
     const prevGpuMap = this._gpuTextureMap;
     this._gpuTextureMap = gpuTextureMap;
     try {
-      if (texture.gpuTexture) {
+      // This pass's own contents when they were captured; otherwise (older saved
+      // captures) the texture's latest contents.
+      const passGpuTexture = texture.passGpuTextures?.get(passId) ?? texture.gpuTexture;
+      if (passGpuTexture) {
+        gpuTextureMap.get(passId)?.removeReference();
+        gpuTextureMap.set(passId, passGpuTexture);
+        passGpuTexture.addReference();
         this._createTextureWidget(passFrame, texture, passId, 256);
-        gpuTextureMap.set(passId, texture.gpuTexture);
-        texture.gpuTexture.addReference();
       }
     } finally {
       this._gpuTextureMap = prevGpuMap;
     }
 
     passFrame.element.onclick = () => {
+      // The pass's rows (and, inside a collapsed debug group, its header) are built lazily: build
+      // them through the pass's beginRenderPass command.
+      const begin = state.commands?.find((c) => c?.method === "beginRenderPass" && c._passIndex === passIndex);
+      if (begin) {
+        const row = ensureCommandWidget(begin);
+        (begin.header?.element.parentElement ?? row?.element)?.scrollIntoView();
+        row?.element.click();
+        return;
+      }
       const element = document.getElementById(`RenderPass_${passIndex}`);
       if (element) {
         element.scrollIntoView();
@@ -4495,6 +4695,16 @@ export class CapturePanel {
           console.error("Failed to upload imported texture data:", e);
         }
       }
+      // Each render pass's own contents, for its thumbnail and attachment views.
+      if (obj.passImageData) {
+        for (const passId of obj.passImageData.keys()) {
+          try {
+            inspectorWindow.createPassTexture(obj, passId);
+          } catch (e) {
+            console.error("Failed to upload imported render pass texture data:", e);
+          }
+        }
+      }
     }
   }
 
@@ -4521,25 +4731,24 @@ export class CapturePanel {
         continue;
       }
 
-      // Match the live passId layout used by webgpu_inspector.js: each
-      // attachment in the captured set gets the next slot (color first, then
-      // depth-stencil), with the slot range starting at renderPassIndex * 10.
-      let attachmentSlot = 0;
+      // Match the live passId layout used by webgpu_inspector.js: a color
+      // attachment's slot is its index, the depth-stencil attachment's is
+      // DEPTH_ATTACHMENT_SLOT, in the range starting at renderPassIndex * 10.
       const attachments = [];
       if (Array.isArray(desc.colorAttachments)) {
-        for (const a of desc.colorAttachments) {
+        desc.colorAttachments.forEach((a, index) => {
           if (a) {
-            attachments.push(a);
+            attachments.push([a, index]);
           }
-        }
+        });
       }
       if (desc.depthStencilAttachment) {
-        attachments.push(desc.depthStencilAttachment);
+        attachments.push([desc.depthStencilAttachment, DEPTH_ATTACHMENT_SLOT]);
       }
 
-      for (const attachment of attachments) {
+      for (const [attachment, slot] of attachments) {
         const texture = this._getTextureFromAttachment(attachment);
-        const passId = renderPassIndex * 10 + attachmentSlot++;
+        const passId = this._getPassId(renderPassIndex, slot);
         if (texture) {
           this._addRenderPassThumbnail(state, texture, passId);
         }

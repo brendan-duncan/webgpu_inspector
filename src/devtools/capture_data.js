@@ -1,6 +1,7 @@
 
 import { decodeBase64 } from "../utils/base64.js";
 import { Signal } from "../utils/signal.js";
+import { applyBufferPool } from "../utils/local_capture.js";
 
 /*interface CaptureTextureFramesMessage {
     chunkCount: number;
@@ -34,6 +35,18 @@ import { Signal } from "../utils/signal.js";
     entryIndex: number;
     offset: number;
     size: number;
+    index: number;
+    count: number;
+    chunk: string;
+}*/
+
+/*interface CaptureBufferPoolMessage {
+    poolId: number;
+    // Flat [commandId, entryIndex, offset, size, originalSize] records locating
+    // each command's captured buffer range in the pool.
+    ranges: number[];
+    offset: number;   // chunk offset in the pool
+    size: number;     // pool size
     index: number;
     count: number;
     chunk: string;
@@ -89,7 +102,16 @@ export class CaptureData {
     this._loadingImages = 0;
     this._loadingBuffers = 0;
     this._captureCount = 0;
+    // commandId -> partial command record ({ bufferData, ... }) for buffer data that
+    // arrived before the command's CaptureFrameCommands batch. Merged in when the
+    // command lands (captureFrameCommands).
     this._pendingCommandBufferData = new Map();
+    // poolId -> { bytes, remaining, ranges } for CaptureBufferPool payloads still
+    // receiving chunks.
+    this._pendingPools = new Map();
+    // Ids of sampled textures whose readback the page deferred (lazy loading); the
+    // panel loads them with RequestTexture when they're needed.
+    this.deferredTextures = new Set();
     this._timestampBuffer = null;
     this._timestampChunkCount = 0;
     // Serial of the current capture (from CaptureFrameResults); readbacks carry the
@@ -157,6 +179,11 @@ export class CaptureData {
     this._timestampChunkCount = 0;
     this._captureSerial = message.serial;
     this._commandsReady = false;
+    if (Array.isArray(message.deferredTextures)) {
+      for (const id of message.deferredTextures) {
+        this.deferredTextures.add(id);
+      }
+    }
     this._timedPasses = [];
     this.timestampData = null;
     // Keep timings that arrived early for this capture; older ones can't match it.
@@ -173,15 +200,25 @@ export class CaptureData {
     const count = message.count;
     const frame = message.frame;
     resolveCommandStacktraces(commands, message.stacktraces);
+    // Merge buffer data that arrived before this batch. Pending entries are keyed by
+    // global command id; this batch holds commands [index, index + count). Entries
+    // for later batches stay pending.
     const pendingCommandBuffers = this._pendingCommandBufferData;
-    for (const ci in pendingCommandBuffers) {
-      const cmdData = pendingCommandBuffers[ci];
-      const cmd = commands[ci];
-      for (const m in cmdData) {
-        cmd[m] = cmdData[m];
+    if (pendingCommandBuffers.size > 0) {
+      for (const [ci, cmdData] of pendingCommandBuffers) {
+        const local = ci - index;
+        if (local < 0 || local >= count) {
+          continue;
+        }
+        const cmd = commands[local];
+        if (cmd) {
+          for (const m in cmdData) {
+            cmd[m] = cmdData[m];
+          }
+        }
+        pendingCommandBuffers.delete(ci);
       }
     }
-    this._pendingCommandBufferData.clear();
     for (let i = 0, j = index; i < count; ++i, ++j) {
       this.commands[j] = commands[i];
     }
@@ -215,6 +252,67 @@ export class CaptureData {
     const count = message.count;
     const chunk = message.chunk;
     this._captureBufferData(id, entryIndex, offset, size, index, count, chunk);
+  }
+
+  /**
+   * Called with each chunk of a buffer-capture pool: the pass's captured buffer
+   * ranges as one payload, plus the table mapping (commandId, entryIndex) to a
+   * range. Decoded once; each command's bufferData[entryIndex] is a view into the
+   * pool, shared by every command that bound the same range.
+   * @param {CaptureBufferPoolMessage} message
+   */
+  captureBufferPool(message) {
+    const { poolId, offset, size, count } = message;
+    let pending = this._pendingPools.get(poolId);
+    if (!pending) {
+      pending = { bytes: count === 1 ? null : new Uint8Array(size), remaining: count, ranges: null };
+      this._pendingPools.set(poolId, pending);
+    }
+    if (Array.isArray(message.ranges)) {
+      pending.ranges = message.ranges;
+    }
+    this._loadedDataChunks--;
+
+    let chunkData = null;
+    try {
+      chunkData = decodeBase64(message.chunk);
+    } catch (error) {
+      console.error(error);
+    }
+    if (chunkData) {
+      if (count === 1 && offset === 0 && chunkData.length === size) {
+        pending.bytes = chunkData;
+      } else if (pending.bytes && offset + chunkData.length <= pending.bytes.length) {
+        pending.bytes.set(chunkData, offset);
+      }
+    }
+    if (--pending.remaining > 0) {
+      this.onUpdateCaptureStatus.emit();
+      return;
+    }
+    this._pendingPools.delete(poolId);
+
+    const ranges = pending.ranges || [];
+    const pool = pending.bytes ?? new Uint8Array(0);
+    // Every record counted toward _loadingBuffers (CaptureBuffers.count), loaded or not.
+    this._loadingBuffers -= Math.floor(ranges.length / 5);
+    applyBufferPool(pool, ranges, (commandId, entryIndex, bytes) => {
+      let command = this.commands[commandId];
+      if (!command) {
+        command = this._pendingCommandBufferData.get(commandId);
+        if (!command) {
+          command = {};
+          this._pendingCommandBufferData.set(commandId, command);
+        }
+      }
+      command.bufferData ??= [];
+      command.dataPending ??= [];
+      command.isBufferDataLoaded ??= [];
+      command.bufferData[entryIndex] = bytes;
+      command.dataPending[entryIndex] = false;
+      command.isBufferDataLoaded[entryIndex] = true;
+    });
+    this.onUpdateCaptureStatus.emit();
   }
 
   /**
@@ -387,8 +485,11 @@ export class CaptureData {
 
     let command = this.commands[id];
     if (!command) {
-      command = this._pendingCommandBufferData[id] ?? {};
-      this._pendingCommandBufferData[id] = command;
+      command = this._pendingCommandBufferData.get(id);
+      if (!command) {
+        command = {};
+        this._pendingCommandBufferData.set(id, command);
+      }
     }
 
     let chunkData;
@@ -415,7 +516,6 @@ export class CaptureData {
       return;
     }
 
-    command = this.commands[id] ?? this._pendingCommandBufferData[id];
     this._addDataMembersToCommand(command, entryIndex, size, count);
     this._loadedDataChunks--;
     try {

@@ -47,3 +47,17 @@ export async function decodeDataUrl(dataUrl) {
   const comma = dataUrl.indexOf(",");
   return decodeBase64(comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl);
 }
+
+// A payload chunk posted from an inspector running in a worker carries its raw bytes as
+// a transferred `chunkBytes` ArrayBuffer instead of a base64 `chunk` string, so the
+// worker never pays for the encode. The main thread calls this when it relays the
+// message toward the extension (whose message pipe is JSON-only). No-op otherwise.
+export function encodeRelayedPayload(message) {
+  const bytes = message?.chunkBytes;
+  if (bytes === undefined) {
+    return message;
+  }
+  message.chunk = encodeBase64(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+  delete message.chunkBytes;
+  return message;
+}
