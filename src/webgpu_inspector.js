@@ -8,6 +8,7 @@ import { alignTo } from "./utils/align.js";
 import { LocalCaptureStore } from "./utils/local_capture.js";
 import { encodeCaptureBinaryParts } from "./utils/capture_binary.js";
 import { BridgeClient } from "./utils/bridge_client.js";
+import { ContextIdStride, contextOfId, allocateContextIndex, resolveWorkerScriptUrl, buildWorkerWrapperSource, cspBlocksBlobWorkers } from "./utils/worker_context.js";
 
 export let webgpuInspector = null;
 
@@ -30,6 +31,16 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
   const _sessionStorage = self.sessionStorage;
   const _postMessage = self.postMessage;
   const _dispatchEvent = self.dispatchEvent;
+
+  // Identity of this context when the Worker proxy (bottom of this file) injected the
+  // inspector into a Web Worker: { index, name, url, srcUrl }. Null on pages and in
+  // manually-injected workers. `index` is this context's unique context index (0 for the
+  // page); object ids are offset by it so they are unique across the page and all of its
+  // workers (see utils/worker_context.js).
+  const _workerInfo = (_self.__webgpuInspectorWorkerInfo && typeof _self.__webgpuInspectorWorkerInfo === "object")
+    ? _self.__webgpuInspectorWorkerInfo : null;
+  const _contextIndex = _workerInfo ? (Number(_workerInfo.index) || 0) : 0;
+  const _contextIdBase = _contextIndex * ContextIdStride;
 
   // Whether the browser extension is present to receive messages. Its loader installs
   // __webgpu_src before running this script (and the Worker proxy propagates it into
@@ -120,7 +131,13 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       this._previousRafTimestamp = 0;
       this._rafFrameRendered = false; // a callback in the current display frame submitted
       this._initialized = true;
-      this._objectID = 1;
+      this._objectID = 1 + _contextIdBase; // see _contextIdBase
+      // Last time requestAnimationFrame was requested or a rAF callback submitted GPU work
+      // (starting with a grace period from load); see _noteSubmit.
+      this._rafActivityTime = performance.now();
+      this._inRafFrame = false;
+      this._syntheticFrameScheduled = false;
+      this._syntheticFrameTime = 0;
       this._lastFrameTime = 0;
       this._captureFrameRequest = false;
       this._errorChecking = 1;
@@ -444,11 +461,15 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
       // Wrap requestAnimationFrame so it can keep track of framerates and frame captures.
       // This requires that the page uses requestAnimationFrame to drive the rendering loop.
-      const __requestAnimationFrame = requestAnimationFrame;
+      // Not every context has it (e.g. workers in some browsers); frames are then
+      // inferred from queue.submit instead (see _noteSubmit).
+      const __requestAnimationFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame : null;
       // Kept for the inspector's own scheduling (status overlay flush) so it doesn't go
       // through the wrapper below and get counted as a page frame. Bound to the global:
       // calling a native function as a method of another object is an "Illegal invocation".
-      this._nativeRequestAnimationFrame = __requestAnimationFrame.bind(_self);
+      this._nativeRequestAnimationFrame = __requestAnimationFrame
+        ? __requestAnimationFrame.bind(_self)
+        : (cb) => setTimeout(() => cb(performance.now()), 16);
       this._currentFrameTime = 0.0;
 
       const __cancelAnimationFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : null;
@@ -475,15 +496,18 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       };
       this._runFrameCallback = runFrameCallback;
 
-      requestAnimationFrame = function (cb) {
-        if (self._framePaused && self._framePauseSteps <= 0) {
-          // Paused: hold the request until a step or resume releases it.
-          const id = self._framePauseNextId++;
-          self._framePauseHeld.set(id, cb);
-          return id;
-        }
-        return __requestAnimationFrame((timestamp) => runFrameCallback(cb, timestamp));
-      };
+      if (__requestAnimationFrame) {
+        requestAnimationFrame = function (cb) {
+          self._rafActivityTime = performance.now();
+          if (self._framePaused && self._framePauseSteps <= 0) {
+            // Paused: hold the request until a step or resume releases it.
+            const id = self._framePauseNextId++;
+            self._framePauseHeld.set(id, cb);
+            return id;
+          }
+          return __requestAnimationFrame((timestamp) => runFrameCallback(cb, timestamp));
+        };
+      }
 
       if (__cancelAnimationFrame) {
         // A request held by a pause must still be cancelable.
@@ -554,7 +578,21 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
       if (!_window) {
         // If _window is null, we're in a worker context. Listen for messages from the main thread.
-        _self.addEventListener("message", eventCallback);
+        // This listener is registered before the worker's own script runs, so it runs first:
+        // it stops inspector traffic from reaching the app's message handlers (and self.onmessage),
+        // and relays it on to any workers this worker created.
+        _self.addEventListener("message", (event) => {
+          const data = event.data;
+          if (!data || typeof data !== "object" || !data.__WebGPUInspector) {
+            return;
+          }
+          event.stopImmediatePropagation();
+          _forwardToChildWorkers(data.__WebGPUInspector);
+          eventCallback(event);
+          if (data.__WebGPUInspector.action === PanelActions.Capture) {
+            self._startSyntheticFrameForCapture();
+          }
+        });
       } else {
         // Listen for messages from the devtools panel.
         _self.addEventListener("__WebGPUInspector", eventCallback);
@@ -1578,6 +1616,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
       if (method === "submit") {
         this._frameSubmitCount++;
+        this._noteSubmit();
         this.disableRecording();
 
         const timestampReadback = this._queueTimestampReadback(object, args[0]);
@@ -2384,6 +2423,12 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
     // The devtools panel has requested a texture to be captured.
     _requestTexture(textureId, mipLevel) {
+      // Panel requests are broadcast to the page and every worker; only the context that
+      // owns the texture answers. (A canvas texture id is not in _trackedObjects, so
+      // without this every context with a canvas would answer.)
+      if (contextOfId(textureId) !== _contextIndex) {
+        return;
+      }
       mipLevel = parseInt(mipLevel || 0) || 0;
       if (textureId < 0) {
         this._captureTextureRequest.set(textureId, null);
@@ -2686,6 +2731,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // only prepares per-callback state; frame timing and the frame counter are handled
     // in _frameEnd, and only for callbacks that submitted GPU work.
     _frameStart(time) {
+      this._inRafFrame = true; // cleared by _frameEnd; see _noteSubmit
       this._frameSubmitCount = 0;
       // Wall-clock at the top of the app's frame callback. _frameEnd subtracts this to
       // get main-thread submit time (CPU cost of building + issuing the frame's work).
@@ -2789,6 +2835,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // callback that blocked the main thread across several vsyncs: rAF can't fire while it
     // runs, so the tick interval grows and the excess periods count as dropped.
     _frameEnd(time) {
+      this._inRafFrame = false;
       // Main-thread time inside the app's frame callback (build + submit). On the
       // async-callback path (cb returns a Promise) this includes awaited time, so read
       // it as callback wall time.
@@ -2857,6 +2904,61 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
 
       this._updateStatusMessage();
+    }
+
+    // Frame boundaries normally come from the wrapped requestAnimationFrame. A loop driven
+    // by setTimeout, or a worker that renders when it gets a message, never runs a rAF
+    // callback, so its frames would never end and a capture would never complete. For
+    // those, a frame ends at the first idle tick (a setTimeout(0) task) after a
+    // queue.submit made outside any rAF callback. Pages that do render from rAF are left
+    // alone: a stray submit outside rAF (e.g. from a load callback) mustn't end a frame.
+    _noteSubmit() {
+      if (this._inRafFrame) {
+        this._rafActivityTime = performance.now();
+        return;
+      }
+      if (this._syntheticFrameScheduled || !this._syntheticFramesAllowed()) {
+        return;
+      }
+      this._syntheticFrameScheduled = true;
+      setTimeout(() => this._syntheticFrameTick(), 0);
+    }
+
+    // Whether frames are inferred from submits: not inside a rAF callback, and no rAF
+    // request or rAF-driven submit in the last second. The window starts at load, so an
+    // app's setup work before its first rAF callback isn't taken for a frame.
+    _syntheticFramesAllowed() {
+      return !this._inRafFrame && !this._framePaused && performance.now() - this._rafActivityTime > 1000;
+    }
+
+    _syntheticFrameTick() {
+      this._syntheticFrameScheduled = false;
+      if (this._frameSubmitCount === 0 || !this._syntheticFramesAllowed()) {
+        return;
+      }
+      // _frameEnd times the frame against the timestamp _frameStart saw, so pass it the
+      // same one: the frame-to-frame interval is the time between synthetic frame starts.
+      this._frameEnd(this._syntheticFrameTime || performance.now());
+      this._beginSyntheticFrame();
+    }
+
+    _beginSyntheticFrame() {
+      const now = performance.now();
+      this._syntheticFrameTime = now;
+      this._frameStart(now);
+      this._inRafFrame = false;
+    }
+
+    // A capture request in a context without a rAF loop starts at the next task, so a
+    // worker that renders one frame per message captures the frame of its next message.
+    _startSyntheticFrameForCapture() {
+      if (!this._syntheticFramesAllowed()) {
+        return;
+      }
+      if (this._captureFrameCount > 0 || this._captureFrameRequest) {
+        return; // already capturing
+      }
+      this._beginSyntheticFrame();
     }
 
     _trackObject(id, object) {
@@ -4036,25 +4138,39 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     _self.webgpuInspector = webgpuInspector;
   }
 
-  // WebGPUInspector can inject itself into Web Workers (see the Worker proxy
-  // below). Such a worker is created from a `blob:` URL, so it loses the
-  // directory context of its original script — relative URLs passed to
-  // fetch / importScripts / new URL() / new WebSocket() / new Request() would
-  // resolve against the blob instead of the worker's real location.
+  // ---------------------------------------------------------------------------
+  // Web Worker support.
   //
-  // To compensate, an injected worker has the directory of its real script
-  // baked into this placeholder and resolves relative URLs against it. The
-  // placeholder is ONLY substituted for inspector-injected workers; on the
-  // main page (and in manually-injected workers) it keeps its `<%=...%>` form,
-  // so none of the URL rewriting below is installed there and the native
-  // URL / WebSocket / Request globals are left untouched.
-  let _webgpuBaseAddress = "<%=_webgpuBaseAddress%>";
+  // When the DevTools panel's "Inspect Workers" setting is on, the Worker proxy
+  // below injects the inspector into every Web Worker the page creates (and,
+  // through the injected copy, into workers those workers create). Each injected
+  // worker is created from a small `blob:` wrapper script that records the
+  // worker's identity (self.__webgpuInspectorWorkerInfo), loads the inspector
+  // source from a blob URL shared by all workers, then loads the real script.
+  //
+  // Inspector messages travel worker -> parent as postMessage({ __WebGPUInspector })
+  // and are relayed up to the page, which dispatches them to the content script.
+  // Panel messages travel the other way: the page (or a worker) forwards them to its
+  // own child workers.
+  // ---------------------------------------------------------------------------
 
   const _URL = URL;
-  const _isInjectedWorker = !_webgpuBaseAddress.startsWith("<%=");
+  const _nativeRevokeObjectURL = _URL.revokeObjectURL;
+
+  // An injected worker loads from a `blob:` URL, so it loses the URL of its real
+  // script: self.location and relative URLs passed to fetch / importScripts /
+  // new URL() / new WebSocket() / new Request() would resolve against the blob.
+  // To compensate, the worker resolves relative URLs against its real script URL
+  // and reports that URL as its location. None of this is installed on pages or in
+  // manually-injected workers.
+  const _isInjectedWorker = !_window && _workerInfo !== null && typeof _workerInfo.url === "string";
+  const _workerScriptUrl = _isInjectedWorker ? _workerInfo.url : null;
 
   if (_isInjectedWorker) {
-    // Resolve a possibly-relative URL against the worker's real base address.
+    // The wrapper's blob URL, which is what the worker's location natively reports.
+    const _wrapperLocation = _self.location.href;
+
+    // Resolve a possibly-relative URL against the worker's real script URL.
     const _getFixedUrl = (url) => {
       if (typeof url !== "string") {
         return url;
@@ -4068,15 +4184,31 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       } catch (e) {
         // Not absolute — fall through and resolve it against the base.
       }
-      // `new URL(relative, base)` performs correct RFC-3986 resolution, which
-      // handles "/abs", "rel", "./rel", "../rel", "?query" and "#hash" — all
-      // cases the previous hand-rolled string concatenation got wrong.
+      // `new URL(relative, base)` performs RFC-3986 resolution, which handles
+      // "/abs", "rel", "./rel", "../rel", "?query" and "#hash". A blob: or data:
+      // script URL can't be a base; the URL is then left as is, which fails the same
+      // way it would have in the uninjected worker.
       try {
-        return new _URL(url, `${_webgpuBaseAddress}/`).href;
+        return new _URL(url, _workerScriptUrl).href;
       } catch (e) {
         return url;
       }
     };
+
+    // Report the real script URL as self.location, so `new URL("x.wasm", self.location)`,
+    // `location.href` based path math, etc. see what they would in the uninjected worker.
+    try {
+      const real = new _URL(_workerScriptUrl);
+      const proto = typeof WorkerLocation === "function" ? WorkerLocation.prototype : Object.prototype;
+      const location = Object.create(proto);
+      for (const key of ["href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash"]) {
+        Object.defineProperty(location, key, { value: real[key], enumerable: true });
+      }
+      Object.defineProperty(location, "toString", { value: () => real.href });
+      Object.defineProperty(_self, "location", { get: () => location, enumerable: true, configurable: true });
+    } catch (e) {
+      // Keep the native location.
+    }
 
     const _origFetch = self.fetch;
     self.fetch = function (input, init) {
@@ -4097,13 +4229,17 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
     URL = new Proxy(URL, {
       construct(target, args, newTarget) {
-        // Only rewrite when the URL is parsed standalone. When a base argument
-        // is supplied, resolution is already correct relative to that base;
-        // rewriting args[0] to an absolute URL would make the base be ignored.
-        if (args.length > 0 && (args.length < 2 || args[1] === undefined)) {
-          args[0] = _getFixedUrl(args[0]);
+        if (args.length > 0) {
+          if (args.length < 2 || args[1] === undefined) {
+            // Only rewrite when the URL is parsed standalone. When a base argument
+            // is supplied, resolution is already correct relative to that base.
+            args[0] = _getFixedUrl(args[0]);
+          } else if (String(args[1]) === _wrapperLocation) {
+            // A base captured from the native (blob) location.
+            args[1] = _workerScriptUrl;
+          }
         }
-        return new target(...args);
+        return Reflect.construct(target, args, newTarget);
       }
     });
 
@@ -4112,7 +4248,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         if (args.length > 0) {
           args[0] = _getFixedUrl(args[0]);
         }
-        return new target(...args);
+        return Reflect.construct(target, args, newTarget);
       }
     });
 
@@ -4123,9 +4259,127 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         if (args.length > 0 && typeof args[0] === "string") {
           args[0] = _getFixedUrl(args[0]);
         }
-        return new target(...args);
+        return Reflect.construct(target, args, newTarget);
       }
     });
+
+    // Tell the panel when the worker closes itself, so it can drop the worker's objects.
+    if (typeof _self.close === "function") {
+      const _nativeClose = _self.close;
+      _self.close = function () {
+        try {
+          webgpuInspector._postMessage({ action: Actions.WorkerTerminated, context: _contextIndex });
+        } catch (e) {
+          // ignore
+        }
+        return _nativeClose.call(_self);
+      };
+    }
+  }
+
+  // Workers created by this context that the inspector was injected into:
+  // { ref: WeakRef<Worker>, index, terminated }. Held weakly: a strong reference
+  // would pin every Worker the page ever created for the life of the page.
+  const _childWorkers = new Set();
+
+  // Panel requests that act on one object: sent only to the context that owns it.
+  const _targetedPanelActions = new Set([
+    PanelActions.RequestTexture,
+    PanelActions.CompileShader,
+    PanelActions.RevertShader
+  ]);
+
+  // Forward a message from the panel to this context's child workers.
+  function _forwardToChildWorkers(message) {
+    if (_childWorkers.size === 0) {
+      return;
+    }
+    // A request for one object goes only toward the context that owns it. An object of a
+    // nested worker is owned by a grandchild, whose index this context doesn't know; those
+    // are sent to every child and ignored by the contexts that don't own the object.
+    let target = -1;
+    if (_targetedPanelActions.has(message.action) && typeof message.id === "number") {
+      target = contextOfId(message.id);
+      if (target === _contextIndex) {
+        return;
+      }
+      let direct = false;
+      for (const child of _childWorkers) {
+        if (child.index === target) {
+          direct = true;
+          break;
+        }
+      }
+      if (!direct) {
+        target = -1;
+      }
+    }
+    for (const child of _childWorkers) {
+      const worker = child.ref.deref();
+      if (worker === undefined || child.terminated) {
+        _childWorkers.delete(child);
+        continue;
+      }
+      if (target !== -1 && child.index !== target) {
+        continue;
+      }
+      try {
+        worker.postMessage({ __WebGPUInspector: message });
+      } catch (e) {
+        // ignore
+      }
+    }
+  }
+
+  // Relay a message from a child worker toward the panel.
+  function _relayFromChildWorker(message) {
+    // Tag this message as coming from a worker to enable proper forwarding in iframe contexts.
+    message.__webgpuInspectorWorker = true;
+    if (_window) {
+      _window.dispatchEvent(new CustomEvent("__WebGPUInspector", { detail: message }));
+    } else {
+      _postMessage({ __WebGPUInspector: message });
+    }
+  }
+
+  // Bundlers' inline-worker helpers create a blob: URL, construct the Worker and revoke the
+  // URL right away. The browser resolves the URL when the Worker is constructed, but the
+  // injected wrapper loads the original script itself, later, from inside the worker, so it
+  // would find the URL revoked. While a worker is loading, a revocation of its script URL is
+  // deferred until it has loaded.
+  const _deferredRevokes = new Map(); // url -> { pending, revoke }
+  let _revokeHookInstalled = false;
+  function _deferRevoke(url) {
+    if (!_revokeHookInstalled) {
+      _revokeHookInstalled = true;
+      _URL.revokeObjectURL = function revokeObjectURL(objectUrl) {
+        const entry = _deferredRevokes.get(String(objectUrl));
+        if (entry) {
+          entry.revoke = true;
+          return;
+        }
+        return _nativeRevokeObjectURL.call(_URL, objectUrl);
+      };
+    }
+    let entry = _deferredRevokes.get(url);
+    if (!entry) {
+      entry = { pending: 0, revoke: false };
+      _deferredRevokes.set(url, entry);
+    }
+    entry.pending++;
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      if (--entry.pending <= 0) {
+        _deferredRevokes.delete(url);
+        if (entry.revoke) {
+          _nativeRevokeObjectURL.call(_URL, url);
+        }
+      }
+    };
   }
 
   // Intercept Worker creation to inject the inspector. Opt-in: the proxy is
@@ -4133,181 +4387,213 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
   // (webgpu_inspector_loader.js sets this global before running the inspector),
   // or when a parent injected worker propagated the flag. Otherwise the native
   // Worker global is left untouched and workers run unmodified.
-  if (_self.__webgpuInspectorInspectWorkers) {
-    Worker = new Proxy(Worker, {
-    construct(target, args, newTarget) {
-      // Inject the inspector before the worker loads. The injected worker also
-      // receives the inspect-workers flag so its own child workers are injected.
-      let src = self.__webgpu_src ? `self.__webgpuInspectorInspectWorkers = true;self.__webgpu_src = ${self.__webgpu_src.toString()};self.__webgpu_src();` : "";
-
-      let url = args[0];
-
-      let _url = null;
-      try {
-        _url = new _URL(url);
-      } catch {
-        const baseUrl = new _URL(import.meta.url);
-        const baseDir = baseUrl.pathname.substring(0, baseUrl.pathname.lastIndexOf("/"));
-        const sep = url.startsWith("/") ? "" : "/";
-        _url = new URL(`${baseUrl.protocol}//${baseUrl.host}${baseDir}${sep}${url}`);
+  if (_self.__webgpuInspectorInspectWorkers && typeof Worker === "function") {
+    // The inspector source, shared by every worker this context (and its workers) create.
+    let inspectorSrcUrl = _workerInfo?.srcUrl ?? null;
+    const getInspectorSrcUrl = () => {
+      if (!inspectorSrcUrl) {
+        const src = `self.__webgpu_src = ${_self.__webgpu_src.toString()};self.__webgpu_src();`;
+        inspectorSrcUrl = _URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
       }
+      return inspectorSrcUrl;
+    };
 
-      // The base address is the worker script's host + directory. Relative
-      // URLs inside the injected worker are resolved against it (see the
-      // `_getFixedUrl` block above), since the worker itself loads from a
-      // `blob:` URL that carries no directory context.
-      const baseDir = _url.pathname.substring(0, _url.pathname.lastIndexOf("/"));
-      const _webgpuBaseAddress = `${_url.protocol}//${_url.host}${baseDir}`;
+    // A top-level page numbers its workers 1, 2, 3...; contexts that can't know which
+    // indices are taken (workers, iframes) pick random ones from a separate range.
+    let isTopLevelPage = false;
+    try {
+      isTopLevelPage = !!_window && _window.parent === _window;
+    } catch (e) {
+      isTopLevelPage = false;
+    }
+    let nextSequentialIndex = 1;
+    let childCount = 0;
+    const randomIndex = () => {
+      const a = new Uint32Array(1);
+      crypto.getRandomValues(a);
+      return a[0] / 4294967296;
+    };
 
-      src = src.replaceAll(`<%=_webgpuBaseAddress%>`, `${_webgpuBaseAddress}`);
-
-      if (args.length > 1 && args[1]?.type === "module") {
-        // Use dynamic import with top-level await rather than a static import.
-        // Static `import` is hoisted: the imported module would evaluate before
-        // `self.__webgpu_src()` runs, so the fetch / URL / WebSocket / Request
-        // proxies installed by the inspector would not yet be in place when the
-        // user's worker code makes its first request against a relative URL.
-        //
-        // Messages posted by the parent while `await import(...)` is still
-        // loading are NOT queued for the user's module: the worker's port
-        // message queue is enabled when the initial evaluation suspends at the
-        // first `await`, so those messages fire with no listener and are lost.
-        // Apps that post a job to a worker right after constructing it (tile
-        // decoders, bake workers, ...) would silently never get a response.
-        // Buffer every message that arrives during the import and re-dispatch
-        // once the user's module has installed its handlers.
-        src += `
-const __wgiQueuedMessages = [];
-const __wgiBufferMessage = (e) => { __wgiQueuedMessages.push(e); };
-self.addEventListener("message", __wgiBufferMessage);
-await import(${JSON.stringify(_url.href)});
-self.removeEventListener("message", __wgiBufferMessage);
-for (const e of __wgiQueuedMessages) {
-  self.dispatchEvent(new MessageEvent("message", { data: e.data, origin: e.origin, lastEventId: e.lastEventId, ports: [...e.ports] }));
-}
-__wgiQueuedMessages.length = 0;`;
-      } else {
-        src += `importScripts(${JSON.stringify(_url.href)});`;
+    // Injection needs blob: workers and blob: scripts. A Content Security Policy that
+    // forbids them makes the injected worker fail to load (asynchronously, so the
+    // constructor can't catch it). Policies in <meta> tags are checked up front; a
+    // violation reported for any other policy (e.g. an HTTP header) turns injection off
+    // for the workers created after it.
+    let blobWorkersBlocked = false;
+    const cspBlocksInjection = () => {
+      if (blobWorkersBlocked) {
+        return true;
       }
-
-      let blob = new Blob([src]);
-      blob = blob.slice(0, blob.size, "text/javascript");
-      args[0] = URL.createObjectURL(blob);
-
-      const backing = new target(...args);
-      backing.__webgpuInspector = true;
-
-      // Forward inspector messages from the page to the worker. The listener holds the
-      // worker only weakly and unregisters itself once the worker is terminated or
-      // collected; a strong reference here would pin every Worker the page ever created
-      // (and this closure) to the window for the life of the page.
-      const backingRef = new WeakRef(backing);
-      const forwardToWorker = (event) => {
-        const worker = backingRef.deref();
-        if (worker === undefined || !worker.__webgpuInspector) {
-          window.removeEventListener("__WebGPUInspector", forwardToWorker);
-          return;
-        }
-        // Only forward messages from the inspector that did not come from a worker.
-        const detail = event.detail;
-        if (detail.__webgpuInspector && !detail.__webgpuInspectorPage) {
-          worker.postMessage({ __WebGPUInspector: detail });
-        }
-      };
-      window.addEventListener("__WebGPUInspector", forwardToWorker);
-
-      backing.addEventListener("message", (event) => {
-        let message = event.data;
-        if (message.__WebGPUInspector) {
-          message = message.__WebGPUInspector;
-        }
-        if (message.__webgpuInspector) {
-          // Tag this message as coming from a worker to enable proper forwarding in iframe contexts
-          message.__webgpuInspectorWorker = true;
-          window.dispatchEvent(new CustomEvent("__WebGPUInspector", { detail: message }));
-        }
-      });
-
-      // The proxy's get trap runs on every property access (worker.postMessage(...) is
-      // one per call), so anything it hands out is created once per worker and reused
-      // rather than re-bound on each access.
-      const boundMethods = new Map();
-
-      // The page's "message" handlers are wrapped to hide the inspector's own traffic.
-      // Remember each wrapper so removeEventListener(handler) still finds the listener
-      // that was actually registered.
-      const handlerWrappers = new WeakMap();
-      const wrapMessageHandler = (handler) => {
-        if (typeof handler !== "function") {
-          return handler;
-        }
-        let wrapper = handlerWrappers.get(handler);
-        if (wrapper === undefined) {
-          wrapper = function (event) {
-            const data = event.data;
-            if (!data || (!data.__webgpuInspector && !data.__WebGPUInspector)) {
-              return handler.call(this, event);
-            }
-          };
-          handlerWrappers.set(handler, wrapper);
-        }
-        return wrapper;
-      };
-
-      const addEventListener = function (type, handler, ...rest) {
-        if (type === "message") {
-          handler = wrapMessageHandler(handler);
-        }
-        return backing.addEventListener(type, handler, ...rest);
-      };
-
-      const removeEventListener = function (type, handler, ...rest) {
-        if (type === "message") {
-          handler = handlerWrappers.get(handler) ?? handler;
-        }
-        return backing.removeEventListener(type, handler, ...rest);
-      };
-
-      // Mark the worker terminated so no further inspector messages are forwarded to it,
-      // and drop the page-side forwarding listener right away.
-      const terminate = function (...args) {
-        const result = backing.terminate(...args);
-        backing.__webgpuInspector = false;
-        window.removeEventListener("__WebGPUInspector", forwardToWorker);
-        return result;
-      };
-
-      return new Proxy(backing, {
-        get(target, prop, receiver) {
-          if (prop === "addEventListener") {
-            return addEventListener;
+      if (_document) {
+        const policies = [];
+        for (const meta of _document.querySelectorAll("meta[http-equiv]")) {
+          if (meta.httpEquiv.toLowerCase() === "content-security-policy") {
+            policies.push(meta.content);
           }
-          if (prop === "removeEventListener") {
-            return removeEventListener;
-          }
-          if (prop === "terminate") {
-            return terminate;
-          }
-
-          if (prop in target) {
-            const value = target[prop];
-            if (typeof value === "function") {
-              let bound = boundMethods.get(prop);
-              if (bound === undefined) {
-                bound = value.bind(target);
-                boundMethods.set(prop, bound);
-              }
-              return bound;
-            }
-            return value;
-          }
-        },
-        set(target, prop, newValue, receiver) {
-          target[prop] = newValue;
+        }
+        if (policies.length && cspBlocksBlobWorkers(policies)) {
           return true;
         }
-      })
-    },
-  });
+      }
+      return false;
+    };
+    const cspEventTarget = _document ?? _self;
+    cspEventTarget.addEventListener?.("securitypolicyviolation", (event) => {
+      if (!blobWorkersBlocked && String(event.blockedURI).startsWith("blob")) {
+        blobWorkersBlocked = true;
+        console.warn("[WebGPU Inspector] The page's Content Security Policy blocks blob: workers, " +
+          "so a worker the inspector injected itself into may have failed to load. Workers created " +
+          "from now on will not be inspected; turn off \"Inspect Workers\" to run all workers unmodified.");
+      }
+    });
+
+    Worker = new Proxy(Worker, {
+      construct(target, args, newTarget) {
+        // Without the inspector source (e.g. manual injection) there is nothing to inject.
+        if (typeof _self.__webgpu_src !== "function" || args.length === 0) {
+          return Reflect.construct(target, args, newTarget);
+        }
+        if (cspBlocksInjection()) {
+          if (!blobWorkersBlocked) {
+            blobWorkersBlocked = true;
+            console.warn("[WebGPU Inspector] Could not inject the inspector into a Worker; it will not be inspected: " +
+              "the page's Content Security Policy blocks blob: workers or scripts.");
+          }
+          return Reflect.construct(target, args, newTarget);
+        }
+
+        const options = args[1];
+        const isModule = options?.type === "module";
+        let wrapperUrl = null;
+        let backing = null;
+        let scriptUrl = null;
+        let index = 0;
+        let name = "";
+        try {
+          // Resolve the script URL the way the Worker constructor would: against the
+          // document's base URL on a page, and the worker's real script URL in a worker.
+          const base = _document ? _document.baseURI : (_workerScriptUrl ?? _self.location.href);
+          scriptUrl = resolveWorkerScriptUrl(args[0], base, _URL);
+          if (scriptUrl === null) {
+            // Let the native constructor throw its own error.
+            return Reflect.construct(target, args, newTarget);
+          }
+
+          index = allocateContextIndex(isTopLevelPage, nextSequentialIndex, randomIndex);
+          if (index === nextSequentialIndex) {
+            nextSequentialIndex++;
+          }
+          childCount++;
+          name = _workerInfo ? `${_workerInfo.name}.${childCount}` : `Worker ${childCount}`;
+
+          const recordStacktraces = webgpuInspector?._gpuWrapper
+            ? webgpuInspector._recordObjectStacktraces
+            : !!_self.__webgpuInspectorRecordStacktraces;
+          const src = buildWorkerWrapperSource({
+            info: { index, name, url: scriptUrl, srcUrl: getInspectorSrcUrl() },
+            recordStacktraces,
+            module: isModule
+          });
+          wrapperUrl = _URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+
+          const wrappedArgs = [...args];
+          wrappedArgs[0] = wrapperUrl;
+          backing = Reflect.construct(target, wrappedArgs, newTarget);
+        } catch (e) {
+          // A Content Security Policy that blocks blob: workers, Trusted Types, ... Run the
+          // worker uninspected rather than break the page.
+          if (wrapperUrl) {
+            _nativeRevokeObjectURL.call(_URL, wrapperUrl);
+          }
+          console.warn("[WebGPU Inspector] Could not inject the inspector into a Worker; it will not be inspected.", e);
+          return Reflect.construct(target, args, newTarget);
+        }
+
+        const child = { ref: new WeakRef(backing), index, terminated: false };
+        _childWorkers.add(child);
+
+        // Release the wrapper blob, and a deferred revocation of the script's blob URL,
+        // once the worker has loaded its script (or failed to).
+        const releaseRevoke = scriptUrl.startsWith("blob:") ? _deferRevoke(scriptUrl) : null;
+        let loaded = false;
+        let loadTimer = 0;
+        const onLoaded = () => {
+          if (loaded) {
+            return;
+          }
+          loaded = true;
+          clearTimeout(loadTimer);
+          _nativeRevokeObjectURL.call(_URL, wrapperUrl);
+          if (releaseRevoke) {
+            releaseRevoke();
+          }
+        };
+        loadTimer = setTimeout(onLoaded, 30000);
+        backing.addEventListener("error", onLoaded);
+
+        // Registered before the page can add its own listeners, so it runs first: inspector
+        // traffic is relayed toward the panel and kept from the page's message handlers,
+        // including worker.onmessage.
+        backing.addEventListener("message", (event) => {
+          const data = event.data;
+          if (!data || typeof data !== "object") {
+            return;
+          }
+          if (data.__WebGPUInspectorWorkerLoaded) {
+            event.stopImmediatePropagation();
+            onLoaded();
+            return;
+          }
+          const message = data.__WebGPUInspector;
+          if (!message || typeof message !== "object") {
+            return;
+          }
+          event.stopImmediatePropagation();
+          if (message.__webgpuInspector) {
+            _relayFromChildWorker(message);
+          }
+        });
+
+        // Tell the panel when the worker is terminated, so it can drop the worker's objects,
+        // and stop forwarding panel messages to it.
+        const nativeTerminate = backing.terminate;
+        Object.defineProperty(backing, "terminate", {
+          value: function terminate() {
+            const result = nativeTerminate.call(this);
+            if (this === backing && !child.terminated) {
+              child.terminated = true;
+              _childWorkers.delete(child);
+              onLoaded();
+              webgpuInspector?._postMessage({ action: Actions.WorkerTerminated, context: index });
+            }
+            return result;
+          },
+          writable: true,
+          configurable: true
+        });
+
+        webgpuInspector?._postMessage({
+          action: Actions.WorkerCreated,
+          context: index,
+          parent: _contextIndex,
+          name,
+          url: scriptUrl
+        });
+
+        return backing;
+      }
+    });
+
+    // Forward panel messages to this page's workers. (A worker forwards to its own
+    // children from its message listener; see the WebGPUInspector constructor.)
+    if (_window) {
+      _window.addEventListener("__WebGPUInspector", (event) => {
+        const detail = event.detail;
+        // Only forward messages from the panel, not the ones the page or its workers sent.
+        if (detail && detail.__webgpuInspector && !detail.__webgpuInspectorPage) {
+          _forwardToChildWorkers(detail);
+        }
+      });
+    }
   }
 })();

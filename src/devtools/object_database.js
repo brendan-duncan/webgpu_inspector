@@ -1,6 +1,7 @@
 import { Actions, PanelActions } from "../utils/actions.js";
 import { Signal } from "../utils/signal.js";
 import * as GPU from "./gpu_objects/index.js";
+import { contextOfId } from "../utils/worker_context.js";
 
 export class ObjectDatabase {
   constructor(port) {
@@ -28,6 +29,10 @@ export class ObjectDatabase {
     this.validationErrors = new Map();
 
     this.capturedObjects = new Map();
+
+    // Inspected Web Workers by context index (the page is context 0): { name, parent, url, terminated }.
+    // An object's context is encoded in its id; see utils/worker_context.js.
+    this.workerContexts = new Map();
 
     this.inspectedObject = null;
 
@@ -69,6 +74,17 @@ export class ObjectDatabase {
           this.skippedFrames = message.skipped ?? 0;
           this.totalSkippedFrames += (message.skipped ?? 0);
           this.onDeltaFrameTime.emit();
+          break;
+        case Actions.WorkerCreated:
+          self.workerContexts.set(message.context, {
+            name: message.name || `Worker ${message.context}`,
+            parent: message.parent ?? 0,
+            url: message.url ?? "",
+            terminated: false
+          });
+          break;
+        case Actions.WorkerTerminated:
+          self._removeWorkerContext(message.context);
           break;
         case Actions.GarbageCollectedLeak: {
           const object = self.getObject(message.id);
@@ -248,6 +264,49 @@ export class ObjectDatabase {
     });
   }
 
+  // The display name of the worker that owns an object, or null for the page's objects.
+  getContextName(id) {
+    const context = contextOfId(id);
+    if (context === 0) {
+      return null;
+    }
+    return this.workerContexts.get(context)?.name ?? `Worker ${context}`;
+  }
+
+  // A worker was terminated or closed: drop its objects, and those of the workers it
+  // created (which ended with it).
+  _removeWorkerContext(context) {
+    if (!context) {
+      return;
+    }
+    const removed = new Set([context]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const [index, info] of this.workerContexts) {
+        if (!removed.has(index) && removed.has(info.parent)) {
+          removed.add(index);
+          grew = true;
+        }
+      }
+    }
+    for (const index of removed) {
+      const info = this.workerContexts.get(index);
+      if (info) {
+        info.terminated = true;
+      }
+    }
+    const ids = [];
+    for (const id of this.allObjects.keys()) {
+      if (removed.has(contextOfId(id))) {
+        ids.push(id);
+      }
+    }
+    for (const id of ids) {
+      this._deleteObject(id, true, false);
+    }
+  }
+
   requestTextureData(texture, mipLevel) {
     if (texture.imageDataPending[mipLevel]) {
       return;
@@ -312,6 +371,7 @@ export class ObjectDatabase {
     this.totalTextureMemory = 0;
     this.totalBufferMemory = 0;
     this.leakedObjects = [];
+    this.workerContexts = new Map();
   }
 
   getObjectDependencies(object) {

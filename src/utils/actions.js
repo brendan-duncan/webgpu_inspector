@@ -19,6 +19,12 @@ export const Actions = {
   GarbageCollectedLeak: "webgpu_inspect_gc_leak",
   // Page -> panel: the frame pause state (paused, frame, held callbacks) after a FramePause.
   FramePauseState: "webgpu_inspect_frame_pause_state",
+  // Page/worker -> panel: an inspected Web Worker was created. Its objects' ids carry its
+  // context index (see utils/worker_context.js). { context, parent, name, url }
+  WorkerCreated: "webgpu_inspect_worker_created",
+  // Page/worker -> panel: an inspected worker was terminated or closed itself; drop its
+  // objects and those of the workers it created. { context }
+  WorkerTerminated: "webgpu_inspect_worker_terminated",
 
   // Wrapper action for a coalesced group of high-frequency notification messages
   // (AddObject, DeleteObject, etc.). The page batches them into one message to cut

@@ -1,4 +1,5 @@
 import { StacktraceCache } from "../../utils/stacktrace.js";
+import { contextOfId, localObjectId } from "../../utils/worker_context.js";
 
 export class GPUObject {
   constructor(id, descriptor, stacktrace) {
@@ -30,7 +31,10 @@ export class GPUObject {
   }
 
   get idName() {
-    return this.id < 0 ? "CANVAS" : this.id;
+    // Objects created in a Web Worker show the worker's context index: "W1:5".
+    const context = contextOfId(this.id);
+    const local = this.id < 0 ? "CANVAS" : localObjectId(this.id);
+    return context === 0 ? local : `W${context}:${local}`;
   }
 
   get referenceCount() {

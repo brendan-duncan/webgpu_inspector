@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>WebGPU Inspector worker harness</title>
+</head>
+<body>
+<p>Drives inspected Web Workers: classic, module, blob: (revoked right away), nested, and
+setTimeout-driven. Run by test/workers/run_worker_inspect_harness.mjs, which injects the
+built inspector the way the extension loader does with "Inspect Workers" on. It can also
+be opened with the extension: the results are logged to the console.</p>
+<pre id="log"></pre>
+<script>
+  // Inspector messages seen on the page (unbatched).
+  window.__inspectorMessages = [];
+  window.addEventListener("__WebGPUInspector", (event) => {
+    const detail = event.detail;
+    if (!detail || !detail.__webgpuInspector) {
+      return;
+    }
+    const list = detail.__webgpuInspectorBatch || [detail];
+    for (const m of list) {
+      window.__inspectorMessages.push(m);
+    }
+  });
+
+  // Messages the app's own worker handlers received, by worker tag.
+  window.__appMessages = [];
+  window.__appLeaks = 0;
+
+  function watch(worker) {
+    worker.onmessage = (event) => {
+      const data = event.data;
+      if (data && (data.__WebGPUInspector || data.__webgpuInspector || data.__WebGPUInspectorWorkerLoaded)) {
+        window.__appLeaks++;
+        return;
+      }
+      window.__appMessages.push(data);
+    };
+    worker.addEventListener("message", (event) => {
+      const data = event.data;
+      if (data && (data.__WebGPUInspector || data.__webgpuInspector || data.__WebGPUInspectorWorkerLoaded)) {
+        window.__appLeaks++;
+      }
+    });
+    worker.onerror = (e) => window.__appMessages.push({ type: "workerError", message: e.message });
+    return worker;
+  }
+
+  window.__workers = {};
+
+  window.startClassic = (tag, extra = "") => {
+    window.__workers[tag] = watch(new Worker(`gpu_worker.js?tag=${tag}${extra}`));
+  };
+  window.startModule = (tag, extra = "") => {
+    window.__workers[tag] = watch(new Worker(new URL(`gpu_worker.js?tag=${tag}${extra}`, location.href), { type: "module" }));
+  };
+  window.startBlob = async (tag) => {
+    const text = await (await fetch("gpu_worker.js")).text();
+    const url = URL.createObjectURL(new Blob([`self.__testTag = ${JSON.stringify(tag)};\n${text}`], { type: "text/javascript" }));
+    // Like a bundler's inline-worker helper: revoke as soon as the Worker exists.
+    window.__workers[tag] = watch(new Worker(url));
+    URL.revokeObjectURL(url);
+    window.__blobUrl = url;
+  };
+  // Post a job immediately after construction (must not be lost while the module loads).
+  window.startModuleWithImmediateMessage = (tag) => {
+    const worker = watch(new Worker(`gpu_worker.js?tag=${tag}`, { type: "module" }));
+    worker.postMessage({ type: "status" });
+    window.__workers[tag] = worker;
+  };
+</script>
+</body>
+</html>

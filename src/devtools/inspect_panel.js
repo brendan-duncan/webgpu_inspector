@@ -1242,6 +1242,10 @@ export class InspectPanel {
     const infoBox = new Div(this.inspectPanel, { class: object.isDeleted ? "info-box info-box-error" : "info-box info-box-success", style: "flex: 0 0 auto;" });
     const idName = object.idName;
     new Div(infoBox, { text: `${name} ID: ${idName} ${object.isDeleted ? "<deleted>" : ""}` });
+    const contextName = this.database.getContextName(object.id);
+    if (contextName) {
+      new Div(infoBox, { text: `Created in ${contextName}`, style: "font-size: 10pt; margin-top: 5px;" });
+    }
     this._inspectedInfoBox = infoBox;
 
     if (object instanceof Texture) {

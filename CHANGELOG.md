@@ -11,6 +11,15 @@
 * Fixed a pass with an unwritten or invalid GPU timestamp (seen in Firefox on macOS) showing a huge negative duration and breaking the Pass Timings total. Such passes are now left untimed and show "Duration: n/a".
 * Fixed the shader debugger reading the wrong data for bound storage and uniform buffers in a capture loaded from a file. Buffer reads returned garbage and arrayLength() returned the wrong count (#49).
 * Fixed the inspector not working on pages loaded from a blob: URL, such as blob:https://example.com/... The extension's scripts now run in blob:, data: and about: documents created by an http(s) or file page.
+* Fixed nested Web Workers (a worker that creates its own workers) failing to start when Inspect Workers is on, and relative worker URLs with a query or hash resolving incorrectly.
+* Fixed inspector messages reaching the page's worker.onmessage handler and the worker's own self.onmessage handler.
+* Fixed inspected workers created from a blob: URL failing to load when the page revokes the URL right after creating the worker, as bundlers' inline workers do.
+* Fixed objects from the page and its workers colliding because they shared ids. The Inspect panel now shows which worker created an object.
+* Fixed frame capture never completing in workers or pages that render from setTimeout or on messages instead of requestAnimationFrame.
+* Fixed self.location in inspected workers reporting a blob: URL instead of the worker's script URL.
+* Workers on pages whose Content Security Policy blocks blob: workers now run uninspected with a console warning, instead of failing.
+* A worker's objects are removed from the Inspect panel when the worker is terminated or closes itself.
+* Workers now share one copy of the inspector source instead of each getting its own, and the Object Stacktraces setting now applies inside workers.
 
 ## v1.8.0
 
