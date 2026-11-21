@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.9.0
 
 * Fixed captured GPU pass timings being shifted or missing, including captures with several queue submits.
 * Fixed saving a capture before its GPU timestamp readbacks finish, leaving passes untimed on a busy GPU.
