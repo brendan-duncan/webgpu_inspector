@@ -295,14 +295,17 @@ const _htmlHelpers = `
       }
     }
 
+    // Rebuild the blob as the TypedArray it was recorded as: writeBuffer's dataOffset/size are in
+    // elements of that type.
     async function B64ToA(type, length, s) {
+      let buffer;
       if (Uint8Array.fromBase64) {
-        const b = Uint8Array.fromBase64(s.substr(s.indexOf(",") + 1));
-        return type === "Uint32Array" ? new Uint32Array(b.buffer) : b;
+        buffer = Uint8Array.fromBase64(s.substr(s.indexOf(",") + 1)).buffer;
+      } else {
+        buffer = await (await fetch(s)).arrayBuffer();
       }
-      const res = await fetch(s);
-      const x = new Uint8Array(await res.arrayBuffer());
-      return type === "Uint32Array" ? new Uint32Array(x.buffer, 0, x.length / 4) : x;
+      const ctor = (/Array$/.test(type) && self[type]?.BYTES_PER_ELEMENT) ? self[type] : Uint8Array;
+      return new ctor(buffer, 0, Math.floor(buffer.byteLength / ctor.BYTES_PER_ELEMENT));
     }`;
 
 /**

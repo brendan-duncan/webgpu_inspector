@@ -174,7 +174,7 @@ export class RecorderPanel {
           const type = message.type;
           const index = message.index;
           const count = message.count;
-          self._recorderData.addData(data, type, index, count);
+          self._recorderData.addData(data, type, index, count, message.size);
           break;
         }
         case Actions.RecordingCommand: {

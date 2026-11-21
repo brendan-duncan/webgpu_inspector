@@ -1,25 +1,46 @@
 import { Signal } from "../utils/signal.js";
 import { TextureUtils } from "../utils/texture_utils.js";
 
+// The recorder tags each data blob with the name of the TypedArray it was captured as. Commands
+// such as writeBuffer(buffer, offset, data, dataOffset, size) give dataOffset/size in elements of
+// that type, so the blob must be rebuilt as the same TypedArray for the replay to be correct.
+const _typedArrayCtors = {
+  "Int8Array": Int8Array,
+  "Uint8Array": Uint8Array,
+  "Uint8ClampedArray": Uint8ClampedArray,
+  "Int16Array": Int16Array,
+  "Uint16Array": Uint16Array,
+  "Int32Array": Int32Array,
+  "Uint32Array": Uint32Array,
+  "Float32Array": Float32Array,
+  "Float64Array": Float64Array,
+  "Float16Array": typeof Float16Array !== "undefined" ? Float16Array : undefined,
+  "BigInt64Array": typeof BigInt64Array !== "undefined" ? BigInt64Array : undefined,
+  "BigUint64Array": typeof BigUint64Array !== "undefined" ? BigUint64Array : undefined
+};
+
+// View an ArrayBuffer as the TypedArray named by `type` (Uint8Array if unknown).
+export function typedArrayFromBuffer(buffer, type) {
+  const ctor = _typedArrayCtors[type] || Uint8Array;
+  return new ctor(buffer, 0, Math.floor(buffer.byteLength / ctor.BYTES_PER_ELEMENT));
+}
+
 async function fetchArrayBuffer(url, type, length) {
   try {
     const res = await fetch(url);
     const buffer = await res.arrayBuffer();
-    if (type === "Uint32Array") {
-      return new Uint32Array(buffer, 0, buffer.byteLength / 4);
-    }
-    return new Uint8Array(buffer, 0, buffer.byteLength);
+    return typedArrayFromBuffer(buffer, type);
   } catch (e) {
     console.error(`Failed to fetch data: ${e.message}`);
   }
-  return new Uint8Array(length);
+  return typedArrayFromBuffer(new ArrayBuffer(length), type);
 }
 
 export class RecorderData {
   constructor(window) {
     this.window = window;
     this.data = [];
-    // Per-data-blob TypedArray type name ("Uint8Array" / "Uint32Array"), kept in parallel with
+    // Per-data-blob TypedArray type name (e.g. "Uint8Array", "Float32Array"), kept in parallel with
     // `data` so a loaded recording can be re-serialized back to a faithful .wgpu / .html.
     this.dataTypes = [];
     this.initializeCommands = [];
@@ -705,10 +726,12 @@ export class RecorderData {
     }
   }
 
-  addData(data, type, index, count) {
+  // `count` is the total number of data blobs in the recording; `size` is this blob's byte length
+  // (the recorder's message.size), used for a slot that arrives without data.
+  addData(data, type, index, count, size = 0) {
     this.dataTypes[index] = type || "Uint8Array";
     if (data === undefined) {
-      this.data[index] = new Uint8Array(count);
+      this.data[index] = typedArrayFromBuffer(new ArrayBuffer(size || 0), type);
       this._dataCount++;
       this.dataReady = this._dataCount >= count;
       this._checkReady();
@@ -805,7 +828,7 @@ export class RecorderData {
           continue;
         }
         const slice = arrayBuffer.slice(dataStart + d.offset, dataStart + d.offset + d.length);
-        this.data[i] = d.type === "Uint32Array" ? new Uint32Array(slice) : new Uint8Array(slice);
+        this.data[i] = typedArrayFromBuffer(slice, d.type);
       }
 
       const init = header.init || [];
@@ -1076,7 +1099,8 @@ export class RecorderData {
     if (method === "__writeData") {
       const dataIndex = args[0];
       const data = this.data[dataIndex];
-      new Uint8Array(object).set(data);
+      // Copy the bytes, whatever TypedArray the blob was recorded as.
+      new Uint8Array(object).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
       return null;
     }
 

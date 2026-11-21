@@ -35,6 +35,7 @@
 * Captures from workers transfer raw bytes to the page instead of base64-encoding them in the worker, and large readbacks are sent across several tasks so the page doesn't stall.
 * Fixed buffer data that arrived before its commands being attached to the wrong command, or building up across captures.
 * Fixed saving a capture hanging for 30 seconds after a failed readback.
+* Fixed the Record panel replaying Float32Array and other non-byte data with the wrong size, and empty data slots being allocated with the wrong size.
 
 ## v1.8.0
 
