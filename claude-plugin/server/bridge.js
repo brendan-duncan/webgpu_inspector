@@ -281,6 +281,7 @@ export class Bridge {
         break;
       case "shaderEditResult":
       case "frameStatsResult":
+      case "ablateResult":
         if (msg.error) {
           this._rejectPending(msg.requestId, new Error(msg.error));
         } else {
@@ -561,6 +562,49 @@ export class Bridge {
       return pages[0];
     }
     throw new Error(`${pages.length} pages connected (${pages.map((p) => p.pageId).join(", ")}). Pass pageId to choose one.`);
+  }
+
+  // Ask a page to measure what its render passes cost by ablating them live
+  // (see src/utils/pass_ablation.js). Resolves with the page's result. The run
+  // takes about 2 x (frames + settle) frames per mode per pass, so the timeout
+  // is sized from the request and assumes a page as slow as 10 fps.
+  requestAblatePasses(opts) {
+    opts = opts || {};
+    return new Promise((resolve, reject) => {
+      let page;
+      try {
+        page = this._pickPage(opts.pageId);
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      const frames = Math.min(Math.max((opts.frames | 0) || 60, 4), 600);
+      const warmupFrames = Math.min(Math.max(opts.warmupFrames === undefined ? 20 : (opts.warmupFrames | 0), 0), 600);
+      const modes = Array.isArray(opts.modes) && opts.modes.length ? opts.modes : ["scissor", "skip-draws"];
+      const passes = opts.pass ? 1 : Math.min(Math.max((opts.maxPasses | 0) || 12, 1), 64);
+      const totalFrames = warmupFrames + passes * modes.length * 2 * Math.ceil(frames * 1.5);
+      const timeoutMs = Math.min(30 * 60 * 1000, 30000 + totalFrames * 100);
+      const requestId = randomUUID();
+      const timer = setTimeout(() => {
+        this._rejectPending(requestId, new Error(`The pass ablation timed out after ${Math.round(timeoutMs / 1000)}s.`));
+      }, timeoutMs);
+      this._pending.set(requestId, { resolve, reject, timer, pageId: page.pageId });
+      const message = {
+        type: "ablatePasses",
+        requestId,
+        pass: opts.pass,
+        modes,
+        frames,
+        warmupFrames,
+        blockFrames: opts.blockFrames,
+        maxPasses: opts.maxPasses
+      };
+      try {
+        page.ws.send(JSON.stringify(message));
+      } catch (e) {
+        this._rejectPending(requestId, new Error(`Failed to send the pass ablation request: ${e.message}`));
+      }
+    });
   }
 
   requestFrameStats(opts) {

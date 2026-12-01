@@ -182,4 +182,20 @@ builds.push({
   ],
 });
 
+// The capture models the plugin server's own (JSON-level) analyses share with
+// the bundle above: small, so the server imports it eagerly.
+builds.push({
+  input: "src/devtools/capture_model.js",
+  output: {
+    format: "es",
+    file: "claude-plugin/server/lib/capture_model.js",
+    sourcemap: false,
+    banner: "// Built from src/devtools/capture_model.js by `npm run build`. Do not edit.",
+  },
+  plugins: [
+    nodeResolve(),
+    terser({ ecma: 2020, module: true, compress: { keep_classnames: true }, mangle: { keep_classnames: true } }),
+  ],
+});
+
 export default builds;

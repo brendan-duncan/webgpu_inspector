@@ -77,6 +77,21 @@ export function resolveCommandStacktraces(commands, stacktraces) {
   }
 }
 
+/**
+ * The frame records a capture file carries ([{ frame, commandStart,
+ * commandCount }]) for one CaptureFrameResults message: `frameStarts` are the
+ * offsets of its frames within its `count` commands, which begin at `base`.
+ * A message without them (an older page script) is one frame.
+ */
+export function frameRecords(frame, frameStarts, base, count) {
+  const starts = Array.isArray(frameStarts) && frameStarts.length ? frameStarts : [0];
+  return starts.map((start, i) => ({
+    frame: (frame ?? 0) + i,
+    commandStart: base + start,
+    commandCount: (i + 1 < starts.length ? starts[i + 1] : count) - start,
+  }));
+}
+
 export class CaptureData {
   /**
    * @param {ObjectDatabase} objectDatabase 
@@ -172,6 +187,9 @@ export class CaptureData {
     const batches = message.batches;
     this.commands.length = count;
     this.frameIndex = frame;
+    // Where each captured frame starts in the command list (a multi-frame
+    // capture arrives as one list); see buildCaptureStream's `frames`.
+    this.frames = frameRecords(frame, message.frameStarts, 0, count);
     this._captureCount = batches;
     // Reset any timestamp buffer left over from a previous capture so this
     // capture allocates a fresh buffer sized for its own timestamp data.

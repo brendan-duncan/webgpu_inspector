@@ -75,6 +75,25 @@ export const CallKind = Object.freeze({
   Bundle: 5,
 });
 
+// Live pass ablation (see src/utils/pass_ablation.js): what a render pass
+// marked for ablation drops. The mark is the role's number on the pass encoder
+// (`__ablate`), so a wrapped method compares one property against a constant
+// decided when it was wrapped.
+//   Draws - "skip-draws": draw, drawIndexed, drawIndirect, drawIndexedIndirect and
+//           executeBundles are not issued, leaving the pass's load, store and
+//           fixed overhead.
+//   State - "scissor": the pass is given a 1x1 scissor rect when it begins, and
+//           the page's own setScissorRect/setViewport are dropped so it stays
+//           that way: the geometry is still processed, almost nothing is shaded.
+export const AblationRole = Object.freeze({
+  None: 0,
+  Draws: 1,
+  State: 2,
+});
+
+const ABLATION_DRAW_METHODS = new Set(["draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect", "executeBundles"]);
+const ABLATION_STATE_METHODS = new Set(["setScissorRect", "setViewport"]);
+
 export class GPUObjectWrapper {
   constructor(idGenerator) {
     this._idGenerator = idGenerator;
@@ -111,8 +130,36 @@ export class GPUObjectWrapper {
     // few thousand of them.
     this.recordObjectStacktraces = false;
     this.recordCommandStacktraces = false;
+    // Live pass ablation, null except while one runs: { active, mode, match,
+    // labels, hits }. Every render pass begun while it is set has its label
+    // counted in `labels`; while `active`, a pass whose label `match` accepts
+    // is ablated in `mode` ("scissor" or "skip-draws") and counted in `hits`.
+    // The draw and state methods test `ablation !== null` first, so this costs
+    // one comparison per call when nothing is being ablated.
+    this.ablation = null;
     this._skipRecord = 0;
+    // The unwrapped setScissorRect, for the 1x1 scissor an ablated pass is given.
+    this._nativeSetScissorRect = GPURenderPassEncoder.prototype.setScissorRect;
     this._wrapGPUTypes();
+  }
+
+  // Called for every beginRenderPass while an ablation is set up.
+  _ablatePass(pass, descriptor) {
+    const ablation = this.ablation;
+    const label = (descriptor && typeof descriptor.label === "string") ? descriptor.label : "";
+    if (ablation.labels) {
+      ablation.labels.set(label, (ablation.labels.get(label) ?? 0) + 1);
+    }
+    if (!ablation.active || !pass || !ablation.match(label)) {
+      return;
+    }
+    ablation.hits++;
+    if (ablation.mode === "scissor") {
+      this._nativeSetScissorRect.call(pass, 0, 0, 1, 1);
+      pass.__ablate = AblationRole.State;
+    } else {
+      pass.__ablate = AblationRole.Draws;
+    }
   }
 
   _wrapGPUTypes() {
@@ -245,11 +292,23 @@ export class GPUObjectWrapper {
     // Command-like methods that can bypass the inspector while no capture is recording.
     const hasFastPath = kind === CallKind.Command || kind === CallKind.SetPipeline ||
       kind === CallKind.SetBindGroup || kind === CallKind.EndPass;
+    // What a live pass ablation drops of this method, if anything. Render bundle
+    // encoders are left alone: a bundle's draws go when its executeBundles does.
+    const ablationRole = isBundle ? AblationRole.None
+      : ABLATION_DRAW_METHODS.has(method) ? AblationRole.Draws
+      : ABLATION_STATE_METHODS.has(method) ? AblationRole.State
+      : AblationRole.None;
+    const isBeginRenderPass = method === "beginRenderPass";
     // One function per wrapped method, with the fast path at the top rather than a
     // separate wrapper calling into this one: an extra frame would shift the
     // stacktraces a capture records (see stacktrace.js, which skips this frame).
     return function () {
       const object = this;
+
+      // A live pass ablation drops this call if the pass is marked for it.
+      if (ablationRole !== AblationRole.None && self.ablation !== null && object.__ablate === ablationRole) {
+        return undefined;
+      }
 
       // Outside a frame capture, the inspector does nothing for a draw, a copy or a
       // pass state change; it used to build an argument array and run both callbacks
@@ -323,6 +382,10 @@ export class GPUObjectWrapper {
           return undefined;
         }
         throw e;
+      }
+
+      if (isBeginRenderPass && self.ablation !== null) {
+        self._ablatePass(result, args[0]);
       }
 
       // Stacktraces are opt-in. Capturing one costs ~16us (see stacktrace.js),

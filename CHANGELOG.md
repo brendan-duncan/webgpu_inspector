@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+* Added a bandwidth model of the frame: the bytes each render pass loads and stores (pixels x bytes per pixel of the format x samples, color and depth-stencil apart, plus resolves) and the bytes texture copies move, with frame totals in bytes and in full-screen equivalents of the canvas, and a count of full-screen passes. The Render Graph report shows it, and the plugin's get_render_graph returns it per pass and per frame; compare_captures reports its change.
+* The render graph's mergeable-passes rule now also finds passes whose attachments are a subset of the other's, and looks past passes in between that can be moved out of the way. It names the passes that would have to move and the bytes saved.
+* Added the render graph rules reopened-target (an attachment reloaded by a later pass that can't be merged with the pass that stored it, with the reason) and copy-through-pass (a single full-target draw that copies one target into a new one of the same size and format).
+* Added a hidden-surface-removal report to GPU Bottlenecks and Frame Issues: the share of a pass's draws that can discard, write frag_depth or use alpha-to-coverage, with the rules opaque-after-alpha-test, discard-in-opaque-pass and bound-never-written. Discard and frag_depth are now found in the shader's syntax tree from the entry point rather than by searching its text.
+* Captures now identify tile-based GPUs (Apple, Arm Mali, Qualcomm Adreno, PowerVR) from the adapter. On one, the findings that cost render-target bandwidth or defeat hidden-surface removal are raised one severity level.
+* Per-pass GPU timestamps are checked before they are used to rank passes. When pass time spans overlap, sum to more than the frame, or are quantized, GPU Bottlenecks and the plugin's analyze_performance say so and rank by modeled workload instead.
+* Captures record the canvas's CSS size and the device pixel ratio, and where each captured frame starts. The plugin's analysis tools take a frame parameter to analyze one frame of a multi-frame capture, list the frames with their main render-target resolution, and report each pass's resolution against the canvas.
+* Added ablate_passes to the Claude Code plugin: it measures what a render pass costs on the device, without timestamp queries, by scissoring it or dropping its draws on the live page, and classifies it as fragment-bound, geometry-bound or bandwidth/fixed. get_frame_stats now also reports GPU latency, measured from the frame's last submit to onSubmittedWorkDone.
+* Added a guide, [Diagnosing a Tile-Based GPU](docs/tile_gpu.md).
+* Fixed GPU Bottlenecks reading a multisampled pass's sample count, format and size from its resolve target, so the MSAA part of "Heavy render targets" never applied. The command summary shows a multisampled attachment's own format and sample count too.
+* Fixed the plugin's get_render_graph reporting an attachment ended with storeOp "discard" as overwrittenBeforeRead. It is now reported as dropped, and overwrittenBeforeRead marks a result a later pass replaced unread.
+* Fixed the plugin's analyze_performance leaving the depth-stencil attachment out of a pass's bytes per pixel, and listing passes in recorded order rather than the order the GPU runs them.
+* Fixed captures loaded from a file losing the order command buffers were submitted in, so the render graph showed their passes in recorded order.
+
 ## v1.9.0
 
 * Fixed captured GPU pass timings being shifted or missing, including captures with several queue submits.

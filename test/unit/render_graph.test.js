@@ -385,3 +385,223 @@ test("render graph: critical path follows measured pass durations", () => {
     assert.deepEqual(graph.criticalPath.map((n) => n.label), ["GBuffer", "Lighting"]);
     assert.equal(graph.criticalPathMs, 3.5);
 });
+
+// ---------------------------------------------------------------------------
+// Bandwidth rules: mergeable-passes (widened), reopened-target, copy-through-pass
+// ---------------------------------------------------------------------------
+
+const PIXELS = 256 * 256;
+
+function depthAttachment(viewId, loadOp = "clear", storeOp = "store", extra = {}) {
+    return { view: ref(viewId, "GPUTextureView"), depthLoadOp: loadOp, depthStoreOp: storeOp, ...extra };
+}
+
+function draws(pipelineId, vertexCount, bindGroupId) {
+    const body = [{ method: "setPipeline", args: [ref(pipelineId, "GPURenderPipeline")] }];
+    if (bindGroupId !== undefined) {
+        body.push({ method: "setBindGroup", args: [0, ref(bindGroupId, "GPUBindGroup")] });
+    }
+    body.push({ method: "draw", args: [vertexCount] });
+    return body;
+}
+
+function frameOf(passes) {
+    return [...encoderCommands(100, passes.flat(), 199), submit(199)];
+}
+
+test("render graph: mergeable-passes accepts a pass whose attachments are a subset of the next", () => {
+    const { add, resolver } = makeWorld();
+    add(new TextureView(20, add(new Texture(10, { label: "albedo" }))));
+    add(new TextureView(21, add(new Texture(11, { label: "depth", format: "depth32float" }))));
+    add(new TextureView(22, add(new Texture(-5))));
+    add(new BindGroup(30, [{ binding: 0, resource: ref(20, "GPUTextureView") }]));
+    add(new Pipeline(40, { vertex: {}, fragment: {} }));
+    const commands = frameOf([
+        renderPass(100, 101, { label: "prepass", depthStencilAttachment: depthAttachment(21) }, draws(40, 300)),
+        renderPass(100, 102, {
+            label: "gbuffer",
+            colorAttachments: [colorAttachment(20)],
+            depthStencilAttachment: depthAttachment(21, "load", "discard"),
+        }, draws(40, 300)),
+        renderPass(100, 103, { label: "present", colorAttachments: [colorAttachment(22)] }, draws(40, 3, 30)),
+    ]);
+    const { findings } = analyzeRenderGraph(buildFrameRenderGraph(commands, resolver));
+    const f = findings.find((x) => x.rule === "mergeable-passes");
+    assert.ok(f, "a depth prepass and the pass that loads its depth merge");
+    assert.equal(f.details.length, 1);
+    assert.equal(f.details[0].earlier.label, "prepass");
+    assert.equal(f.details[0].later.label, "gbuffer");
+    // The store of the prepass's depth and the load of it again: 4 bytes a pixel each.
+    assert.equal(f.details[0].bytesSaved, 2 * PIXELS * 4);
+    assert.equal(f.bytes, 2 * PIXELS * 4);
+    assert.equal(f.details[0].moved.length, 0);
+    assert.match(f.message, /writeMask 0/, "the pipelines of the smaller pass need the extra attachments");
+    assert.ok(!findings.find((x) => x.rule === "reopened-target"), "what merges is not also reported as reopened");
+});
+
+test("render graph: mergeable-passes looks past a pass in between that uses none of the attachments", () => {
+    const { add, resolver } = makeWorld();
+    add(new TextureView(20, add(new Texture(10, { label: "scene" }))));
+    add(new TextureView(21, add(new Texture(11, { label: "shadow map", format: "depth32float" }))));
+    add(new TextureView(22, add(new Texture(-5))));
+    add(new BindGroup(30, [{ binding: 0, resource: ref(21, "GPUTextureView") }]));
+    add(new BindGroup(31, [{ binding: 0, resource: ref(20, "GPUTextureView") }]));
+    add(new Pipeline(40, { vertex: {}, fragment: {} }));
+    const commands = frameOf([
+        renderPass(100, 101, { label: "opaque", colorAttachments: [colorAttachment(20)] }, draws(40, 300)),
+        // Between the two, and the second pass depends on it; it reads nothing the first wrote.
+        renderPass(100, 102, { label: "shadows", depthStencilAttachment: depthAttachment(21) }, draws(40, 300)),
+        renderPass(100, 103, { label: "lit", colorAttachments: [colorAttachment(20, "load")] }, draws(40, 300, 30)),
+        renderPass(100, 104, { label: "present", colorAttachments: [colorAttachment(22)] }, draws(40, 3, 31)),
+    ]);
+    const { findings } = analyzeRenderGraph(buildFrameRenderGraph(commands, resolver));
+    const f = findings.find((x) => x.rule === "mergeable-passes");
+    assert.ok(f);
+    const [detail] = f.details;
+    assert.equal(detail.earlier.label, "opaque");
+    assert.equal(detail.later.label, "lit");
+    assert.deepEqual(detail.moved.map((m) => [m.node.label, m.where]), [["shadows", "before"]]);
+    assert.match(f.message, /move shadows before opaque/);
+    assert.equal(detail.bytesSaved, 2 * PIXELS * 4);
+    assert.ok(!findings.find((x) => x.rule === "reopened-target"));
+});
+
+test("render graph: reopened-target names the pass in between that samples the attachment", () => {
+    const { add, resolver } = makeWorld();
+    add(new TextureView(20, add(new Texture(10, { label: "albedo" }))));
+    add(new TextureView(21, add(new Texture(11, { label: "depth", format: "depth32float" }))));
+    add(new TextureView(23, add(new Texture(12, { label: "ao", format: "r8unorm" }))));
+    add(new TextureView(22, add(new Texture(-5))));
+    add(new BindGroup(30, [{ binding: 0, resource: ref(21, "GPUTextureView") }]));   // samples depth
+    add(new BindGroup(31, [{ binding: 0, resource: ref(23, "GPUTextureView") }]));   // samples ao
+    add(new BindGroup(32, [{ binding: 0, resource: ref(20, "GPUTextureView") }]));   // samples albedo
+    add(new Pipeline(40, { vertex: {}, fragment: {} }));
+    const commands = frameOf([
+        renderPass(100, 101, {
+            label: "gbuffer",
+            colorAttachments: [colorAttachment(20)],
+            depthStencilAttachment: depthAttachment(21),
+        }, draws(40, 300)),
+        renderPass(100, 102, { label: "ssao", colorAttachments: [colorAttachment(23)] }, draws(40, 3, 30)),
+        renderPass(100, 103, {
+            label: "forward",
+            colorAttachments: [colorAttachment(20, "load")],
+            depthStencilAttachment: depthAttachment(21, "load", "discard"),
+        }, draws(40, 300, 31)),
+        renderPass(100, 104, { label: "present", colorAttachments: [colorAttachment(22)] }, draws(40, 3, 32)),
+    ]);
+    const { findings } = analyzeRenderGraph(buildFrameRenderGraph(commands, resolver));
+    assert.ok(!findings.find((x) => x.rule === "mergeable-passes"), "ssao can't move: it reads the gbuffer depth, and forward reads its ao");
+    const f = findings.find((x) => x.rule === "reopened-target");
+    assert.ok(f);
+    assert.equal(f.node.label, "forward");
+    const [detail] = f.details;
+    assert.equal(detail.reason, "intervening-pass");
+    assert.equal(detail.blockedBy.label, "ssao");
+    assert.match(detail.reasonText, /ssao samples "depth" in between/);
+    // The reload: albedo (4 bytes) and depth (4 bytes) per pixel.
+    assert.equal(detail.reloadBytes, 2 * PIXELS * 4);
+    assert.equal(f.bytes, 2 * PIXELS * 4);
+});
+
+test("render graph: reopened-target says when the later pass samples what the earlier renders to", () => {
+    const { add, resolver } = makeWorld();
+    add(new TextureView(20, add(new Texture(10, { label: "albedo" }))));
+    add(new TextureView(21, add(new Texture(11, { label: "depth", format: "depth32float" }))));
+    add(new TextureView(22, add(new Texture(-5))));
+    add(new BindGroup(30, [{ binding: 0, resource: ref(20, "GPUTextureView") }]));
+    add(new Pipeline(40, { vertex: {}, fragment: {} }));
+    const commands = frameOf([
+        renderPass(100, 101, {
+            label: "gbuffer",
+            colorAttachments: [colorAttachment(20)],
+            depthStencilAttachment: depthAttachment(21),
+        }, draws(40, 300)),
+        // Lights the canvas from the G-buffer, depth-tested against the same depth.
+        renderPass(100, 102, {
+            label: "lighting",
+            colorAttachments: [colorAttachment(22)],
+            depthStencilAttachment: depthAttachment(21, "load", "discard"),
+        }, draws(40, 3, 30)),
+    ]);
+    const { findings } = analyzeRenderGraph(buildFrameRenderGraph(commands, resolver));
+    assert.ok(!findings.find((x) => x.rule === "mergeable-passes"));
+    const f = findings.find((x) => x.rule === "reopened-target");
+    assert.ok(f);
+    assert.equal(f.details[0].reason, "samples-earlier-attachment");
+    assert.match(f.details[0].reasonText, /it samples "albedo", which gbuffer renders to/);
+    assert.equal(f.details[0].reloadBytes, PIXELS * 4, "only depth is reloaded");
+});
+
+test("render graph: reopened-target reports differing attachment sets", () => {
+    const { add, resolver } = makeWorld();
+    add(new TextureView(20, add(new Texture(10, { label: "color" }))));
+    add(new TextureView(21, add(new Texture(11, { label: "normals" }))));
+    add(new TextureView(23, add(new Texture(12, { label: "velocity" }))));
+    add(new Pipeline(40, { vertex: {}, fragment: {} }));
+    const commands = frameOf([
+        renderPass(100, 101, { label: "first", colorAttachments: [colorAttachment(20), colorAttachment(21)] }, draws(40, 300)),
+        renderPass(100, 102, { label: "second", colorAttachments: [colorAttachment(20, "load"), colorAttachment(23)] }, draws(40, 300)),
+    ]);
+    const { findings } = analyzeRenderGraph(buildFrameRenderGraph(commands, resolver));
+    assert.ok(!findings.find((x) => x.rule === "mergeable-passes"));
+    const f = findings.find((x) => x.rule === "reopened-target");
+    assert.ok(f);
+    assert.equal(f.details[0].reason, "different-attachments");
+    assert.match(f.details[0].reasonText, /only first has "normals"; only second has "velocity"/);
+});
+
+test("render graph: copy-through-pass flags a single full-target draw into a new same-format target", () => {
+    const { add, resolver } = makeWorld();
+    add(new TextureView(20, add(new Texture(10, { label: "hdr" }))));
+    add(new TextureView(21, add(new Texture(11, { label: "graded" }))));
+    add(new TextureView(23, add(new Texture(12, { label: "half", width: 128, height: 128 }))));
+    add(new TextureView(22, add(new Texture(-5, { format: "bgra8unorm" }))));
+    add(new BindGroup(30, [{ binding: 0, resource: ref(20, "GPUTextureView") }]));
+    add(new BindGroup(31, [{ binding: 0, resource: ref(21, "GPUTextureView") }]));
+    add(new Pipeline(40, { vertex: {}, fragment: {} }));
+    const commands = frameOf([
+        renderPass(100, 101, { label: "scene", colorAttachments: [colorAttachment(20)] }, draws(40, 300)),
+        // Same size and format as what it samples, cleared, one triangle.
+        renderPass(100, 102, { label: "grade", colorAttachments: [colorAttachment(21)] }, draws(40, 3, 30)),
+        // A downsample is a different size, and the present a different format: neither is a copy-through.
+        renderPass(100, 103, { label: "downsample", colorAttachments: [colorAttachment(23)] }, draws(40, 3, 31)),
+        renderPass(100, 104, { label: "present", colorAttachments: [colorAttachment(22)] }, draws(40, 3, 31)),
+    ]);
+    const { findings } = analyzeRenderGraph(buildFrameRenderGraph(commands, resolver));
+    const f = findings.find((x) => x.rule === "copy-through-pass");
+    assert.ok(f);
+    assert.deepEqual(f.nodes.map((n) => n.label), ["grade"]);
+    assert.equal(f.details[0].source, "\"hdr\"");
+    assert.equal(f.details[0].storeBytes, PIXELS * 4);
+    assert.equal(f.severity, "low");
+});
+
+test("render graph: on a tile-based GPU the bandwidth rules are raised one level", () => {
+    const { add, resolver } = makeWorld();
+    add(new TextureView(22, add(new Texture(-5))));
+    const commands = frameOf([
+        renderPass(100, 101, { label: "opaque", colorAttachments: [colorAttachment(22)] }),
+        renderPass(100, 102, { label: "transparent", colorAttachments: [colorAttachment(22, "load")] }),
+    ]);
+    const graph = buildFrameRenderGraph(commands, resolver);
+    const plain = analyzeRenderGraph(graph).findings.find((x) => x.rule === "mergeable-passes");
+    const tiled = analyzeRenderGraph(graph, { tileBased: true }).findings.find((x) => x.rule === "mergeable-passes");
+    assert.equal(plain.severity, "medium");
+    assert.equal(tiled.severity, "high");
+    assert.equal(tiled.raisedForTileBasedGpu, true);
+});
+
+test("render graph: execution order is recovered without the class of each command", () => {
+    // Two encoders recorded in one order and submitted in the other, as a
+    // capture loaded by a build that did not keep `class` has them.
+    const { add, resolver } = makeWorld();
+    add(new TextureView(22, add(new Texture(-5))));
+    const strip = (list) => list.map(({ class: _class, ...rest }) => rest);
+    const a = encoderCommands(100, renderPass(100, 101, { label: "A", colorAttachments: [colorAttachment(22)] }), 103);
+    const b = encoderCommands(200, renderPass(200, 201, { label: "B", colorAttachments: [colorAttachment(22)] }), 203);
+    const frame = strip([...a, ...b, submit(203, 103)]);
+    const order = executionOrder(frame).filter((e) => e.command.method === "beginRenderPass").map((e) => e.command.args[0].label);
+    assert.deepEqual(order, ["B", "A"]);
+    assert.deepEqual(buildFrameRenderGraph(frame, resolver).nodes.map((n) => n.label), ["B", "A"]);
+});

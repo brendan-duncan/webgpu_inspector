@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>Pass ablation</title>
+    <style>
+      body { font-family: sans-serif; margin: 16px; }
+      canvas { display: block; width: 960px; height: 540px; border: 1px solid #888; }
+    </style>
+  </head>
+  <body>
+    <h3>Pass ablation</h3>
+    <p>
+      Four labeled render passes whose cost is of a known kind, for checking the plugin's
+      <code>ablate_passes</code> tool (and <code>get_frame_stats</code>'s GPU latency) on a device:
+    </p>
+    <ul>
+      <li><b>Geometry Heavy</b>: a few million vertices of triangles that are all clipped away. Expected: geometry-bound.</li>
+      <li><b>Fragment Heavy</b>: one full-screen triangle with a long loop per pixel. Expected: fragment-bound.</li>
+      <li><b>Wide Targets</b>: four rgba16float targets cleared and stored, one tiny draw. Expected: bandwidth/fixed.</li>
+      <li><b>Present</b>: copies the result to the canvas.</li>
+    </ul>
+    <p>
+      Add <code>?vertices=N</code> (millions, default 3) and <code>?loops=N</code> (default 400) to scale the two heavy passes.
+    </p>
+    <canvas id="canvas" width="960" height="540"></canvas>
+    <script type="module">
+      const params = new URLSearchParams(location.search);
+      const vertexCount = Math.round(parseFloat(params.get("vertices") ?? "3") * 1e6 / 3) * 3;
+      const loops = parseInt(params.get("loops") ?? "400", 10);
+
+      const adapter = await navigator.gpu.requestAdapter();
+      const device = await adapter.requestDevice();
+      const canvas = document.getElementById("canvas");
+      const context = canvas.getContext("webgpu");
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({ device, format });
+
+      const size = [canvas.width, canvas.height];
+      const target = (label, fmt) => device.createTexture({
+        label, size, format: fmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      const scene = target("scene", "rgba8unorm");
+      const wide = [0, 1, 2, 3].map((i) => target(`wide ${i}`, "rgba16float"));
+
+      // Triangles generated from the vertex index, all placed outside the clip
+      // volume: the vertex shader runs for every vertex, nothing is rasterized.
+      const geometryModule = device.createShaderModule({ label: "geometry heavy", code: `
+        @vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4f {
+          let f = f32(i);
+          var p = vec3f(sin(f * 0.37), cos(f * 0.11), sin(f * 0.05));
+          for (var k = 0; k < 4; k++) {
+            p = vec3f(p.y * 1.1 + 0.1, p.z * 0.9 - 0.1, p.x);
+          }
+          return vec4f(p.xy * 0.1 + vec2f(3.0, 3.0), 0.5, 1.0);
+        }
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }` });
+      const geometryPipeline = device.createRenderPipeline({
+        label: "geometry heavy", layout: "auto",
+        vertex: { module: geometryModule, entryPoint: "vs" },
+        fragment: { module: geometryModule, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+      });
+
+      const fullscreen = `
+        @vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4f {
+          return vec4f(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+        }`;
+      const fragmentModule = device.createShaderModule({ label: "fragment heavy", code: `${fullscreen}
+        @fragment fn fs(@builtin(position) pos : vec4f) -> @location(0) vec4f {
+          var v = pos.xy * 0.001;
+          for (var k = 0; k < ${loops}; k++) {
+            v = vec2f(sin(v.x * 1.7 + v.y) + 0.01, cos(v.y * 1.3 - v.x));
+          }
+          return vec4f(v * 0.5 + 0.5, 0.25, 1.0);
+        }` });
+      const fragmentPipeline = device.createRenderPipeline({
+        label: "fragment heavy", layout: "auto",
+        vertex: { module: fragmentModule, entryPoint: "vs" },
+        fragment: { module: fragmentModule, entryPoint: "fs", targets: [{ format: "rgba8unorm", blend: {
+          color: { srcFactor: "one", dstFactor: "one" }, alpha: { srcFactor: "one", dstFactor: "one" } } }] },
+      });
+
+      const wideModule = device.createShaderModule({ label: "wide targets", code: `
+        struct Out { @location(0) a : vec4f, @location(1) b : vec4f, @location(2) c : vec4f, @location(3) d : vec4f }
+        @vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4f {
+          return vec4f(f32(i) * 0.01 - 0.9, f32(i & 1u) * 0.01 - 0.9, 0.0, 1.0);
+        }
+        @fragment fn fs() -> Out { return Out(vec4f(1.0), vec4f(0.5), vec4f(0.25), vec4f(0.125)); }` });
+      const widePipeline = device.createRenderPipeline({
+        label: "wide targets", layout: "auto",
+        vertex: { module: wideModule, entryPoint: "vs" },
+        fragment: { module: wideModule, entryPoint: "fs", targets: wide.map(() => ({ format: "rgba16float" })) },
+      });
+
+      const presentModule = device.createShaderModule({ label: "present", code: `${fullscreen}
+        @group(0) @binding(0) var scene : texture_2d<f32>;
+        @group(0) @binding(1) var wide0 : texture_2d<f32>;
+        @fragment fn fs(@builtin(position) pos : vec4f) -> @location(0) vec4f {
+          let p = vec2i(pos.xy);
+          return textureLoad(scene, p, 0) + textureLoad(wide0, p, 0) * 0.1;
+        }` });
+      const presentPipeline = device.createRenderPipeline({
+        label: "present", layout: "auto",
+        vertex: { module: presentModule, entryPoint: "vs" },
+        fragment: { module: presentModule, entryPoint: "fs", targets: [{ format }] },
+      });
+      const presentBindGroup = device.createBindGroup({
+        label: "present", layout: presentPipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: scene.createView() }, { binding: 1, resource: wide[0].createView() }],
+      });
+
+      const sceneView = scene.createView();
+      const wideViews = wide.map((t) => t.createView());
+
+      function frame() {
+        const encoder = device.createCommandEncoder({ label: "frame" });
+        {
+          const pass = encoder.beginRenderPass({ label: "Geometry Heavy", colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
+          pass.setPipeline(geometryPipeline);
+          pass.draw(vertexCount);
+          pass.end();
+        }
+        {
+          const pass = encoder.beginRenderPass({ label: "Fragment Heavy", colorAttachments: [
+            { view: sceneView, loadOp: "load", storeOp: "store" }] });
+          pass.setPipeline(fragmentPipeline);
+          pass.setViewport(0, 0, size[0], size[1], 0, 1);
+          pass.draw(3);
+          pass.end();
+        }
+        {
+          const pass = encoder.beginRenderPass({ label: "Wide Targets", colorAttachments: wideViews.map((view) => (
+            { view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] })) });
+          pass.setPipeline(widePipeline);
+          pass.draw(3);
+          pass.end();
+        }
+        {
+          const pass = encoder.beginRenderPass({ label: "Present", colorAttachments: [
+            { view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }] });
+          pass.setPipeline(presentPipeline);
+          pass.setBindGroup(0, presentBindGroup);
+          pass.draw(3);
+          pass.end();
+        }
+        device.queue.submit([encoder.finish()]);
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    </script>
+  </body>
+</html>

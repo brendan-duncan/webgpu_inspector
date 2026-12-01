@@ -167,6 +167,7 @@ const PROGRESS_CHUNK = 500;
  *   the caller can yield to the event loop to keep a progress UI painting.
  * @returns {Promise<{
  *   frame: number,
+ *   frames: Array<Object>|null,
  *   commands: Array<Object>,
  *   statistics: CaptureStatistics,
  *   importedObjectIds: Set<number>
@@ -267,6 +268,9 @@ export async function importCaptureJson(data, database, idOffset, payloads, onPr
     if (c.args !== undefined) cmd.args = _rewriteValue(c.args, idOffset, payloads);
     if (c.result !== undefined) cmd.result = _rewriteValue(c.result, idOffset, payloads);
     if (c.stacktrace) cmd.stacktrace = c.stacktrace;
+    // The interface the command was called on ("GPURenderPassEncoder", ...):
+    // the render graph orders passes by submit() with it.
+    if (typeof c.class === "string") cmd.class = c.class;
     if (c.passIndex !== undefined) cmd._passIndex = c.passIndex;
     // Captures saved before timestamps were validated can hold a negative
     // duration from an unwritten end timestamp; leave those passes untimed.
@@ -305,6 +309,8 @@ export async function importCaptureJson(data, database, idOffset, payloads, onPr
 
   return {
     frame: typeof data.frame === "number" ? data.frame : 0,
+    // Where each captured frame starts, when the file records it.
+    frames: Array.isArray(data.frames) ? data.frames : null,
     commands,
     statistics,
     importedObjectIds

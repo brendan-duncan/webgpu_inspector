@@ -35,15 +35,19 @@ export function buildBottleneckView(params) {
     const passes = collectPassStats(params.commands, {
         getObject: (id) => params.database.getObject(id),
         getTextureFromAttachment: params.getTextureFromAttachment,
+        getBundleCommands: (id) => params.database.getObject(id)?.commands ?? null,
     });
 
     const render = (measureNotes) => {
-        const result = analyzePasses(passes);
+        const result = analyzePasses(passes, { tileBased: params.gpu?.tileBased === true });
         const timed = passes.some((p) => p.durationMs !== null);
         const measured = passes.some((p) => p.rasterized !== undefined);
         status.text = `${passes.length} pass${passes.length === 1 ? "" : "es"}${timed ? `, ${fmt(passes.reduce((s, p) => s + (p.durationMs ?? 0), 0), 3)} ms of GPU time` : ""}, ${result.issues.length} finding${result.issues.length === 1 ? "" : "s"}.`;
         notes.removeAllChildren();
         const allNotes = [];
+        if (result.timing && !result.timing.reliable) {
+            allNotes.push(`The pass timestamps can't be ranked: ${result.timing.reason}`);
+        }
         if (!timed) {
             allNotes.push("The capture has no pass timings, so passes can't be ranked by GPU time. Capture with Profile Passes (in the ☰ menu's Capture Settings) for them.");
         }

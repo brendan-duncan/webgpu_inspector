@@ -6,6 +6,21 @@
 // blobs back to the caller — captures are routinely multi-megabyte. Callers
 // get summaries, counts, and decoded windows instead.
 
+// The capture models shared with the inspector's own analyses (execution order,
+// format sizes, GPU class, canvas, timing reliability, frames), built from
+// src/devtools/capture_model.js by `npm run build`.
+import {
+  analyzeTimingReliability,
+  captureCanvas,
+  captureFrames,
+  captureGpu,
+  executionOrder,
+  formatBytes as formatAspectBytes,
+  hasFrameBoundaries,
+  selectFrame,
+  timedPassSpans
+} from "./lib/capture_model.js";
+
 const DRAW_METHODS = new Set([
   "draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect"
 ]);
@@ -145,6 +160,118 @@ function writeBufferBytes(args) {
   return 0;
 }
 
+// --- Frames ----------------------------------------------------------------
+
+// One captured frame of a capture, as a capture of its own: the same objects,
+// and a command list of the same length in which every command outside the
+// frame is null. Command indices therefore stay the capture's, so an index
+// from a per-frame result works with get_commands / get_draw_state as it is.
+// `frame` is the frame's position in the capture (0 = first captured);
+// undefined returns the capture unchanged (all frames together).
+export function frameView(capture, frame) {
+  if (frame === undefined || frame === null) {
+    return capture;
+  }
+  const range = selectFrame(capture, frame);
+  const all = commandsOf(capture);
+  const commands = new Array(all.length).fill(null);
+  for (let i = range.commandStart; i < range.commandEnd; ++i) {
+    commands[i] = all[i];
+  }
+  return Object.assign({}, capture, { commands, __frameRange: range });
+}
+
+// Whether a capture's (or one frame's) per-pass timestamps can be ranked; null
+// when it has none. Judged frame by frame: passes of different frames don't
+// share a frame interval.
+export function captureTiming(capture) {
+  const commands = commandsOf(capture);
+  const frameIntervalMs = capture && capture.frameStats ? num(capture.frameStats.avgFrameMs) : 0;
+  const ranges = capture && capture.__frameRange ? [capture.__frameRange] : captureFrames(capture);
+  let verdict = null;
+  for (const range of ranges) {
+    const t = analyzeTimingReliability(
+      timedPassSpans(commands.slice(range.commandStart, range.commandEnd)), { frameIntervalMs });
+    if (t && !t.reliable) {
+      return { reliable: false, reason: t.reason, checks: t.checks };
+    }
+    if (t && !verdict) {
+      verdict = { reliable: true };
+    }
+  }
+  return verdict;
+}
+
+// The frames of a capture, each with what it takes to see a change between
+// them: pass and draw counts, total GPU time when timed, and the resolution of
+// its main render target (the color target of the pass with the most draws).
+export function summarizeFrames(capture) {
+  const all = commandsOf(capture);
+  return captureFrames(capture).map((range) => {
+    let renderPasses = 0;
+    let computePasses = 0;
+    let draws = 0;
+    let gpuMs = 0;
+    let timed = 0;
+    for (let i = range.commandStart; i < range.commandEnd; ++i) {
+      const cmd = all[i];
+      if (!cmd || !cmd.method) {
+        continue;
+      }
+      if (cmd.method === "beginRenderPass" || cmd.method === "beginComputePass") {
+        if (cmd.method === "beginRenderPass") {
+          renderPasses++;
+        } else {
+          computePasses++;
+        }
+        if (typeof cmd.duration === "number") {
+          gpuMs += cmd.duration;
+          timed++;
+        }
+      } else if (DRAW_METHODS.has(cmd.method)) {
+        draws++;
+      }
+    }
+    const view = Object.assign({}, capture, { commands: all.map((c, i) => (i >= range.commandStart && i < range.commandEnd ? c : null)) });
+    let main = null;
+    let largest = null;
+    for (const p of analyzeRenderPasses(view)) {
+      if (!p.target) {
+        continue;
+      }
+      if (!main || p.draws > main.draws || (p.draws === main.draws && p.target.width * p.target.height > main.target.width * main.target.height)) {
+        main = p;
+      }
+      if (!largest || p.target.width * p.target.height > largest.target.width * largest.target.height) {
+        largest = p;
+      }
+    }
+    const entry = {
+      frame: range.index,
+      frameNumber: range.frame,
+      commandRange: [range.commandStart, range.commandEnd - 1],
+      renderPasses,
+      computePasses,
+      draws
+    };
+    if (timed) {
+      entry.gpuMs = round3(gpuMs);
+    }
+    if (main) {
+      entry.mainTarget = { width: main.target.width, height: main.target.height, pass: main.label || `#${main.pass}` };
+    }
+    if (largest && largest !== main) {
+      entry.largestTarget = { width: largest.target.width, height: largest.target.height, pass: largest.label || `#${largest.pass}` };
+    }
+    return entry;
+  });
+}
+
+// { vendor, architecture, tileBased } of the GPU a capture was taken on.
+function gpuOf(capture) {
+  return captureGpu(capture) || { vendor: "", architecture: "", tileBased: null, note: "The capture has no adapter info." };
+}
+
 // Build a compact summary of a capture: object/command counts, derived
 // render statistics, validation errors, and heuristic issues. `options` can
 // omit the heavier `methodCounts` map and `issues` list for a leaner result.
@@ -229,6 +356,9 @@ export function summarizePasses(commands) {
 
 export function summarize(capture, options) {
   options = options || {};
+  // The whole capture, for what is not per frame (objects, the frame list).
+  const whole = capture;
+  capture = frameView(capture, options.frame);
   const objects = objectsOf(capture);
   const commands = commandsOf(capture);
 
@@ -291,7 +421,9 @@ export function summarize(capture, options) {
     toolVersion: capture && capture.toolVersion,
     frame: (capture && capture.frame) || 0,
     exportedAt: capture && capture.exportedAt,
-    totalCommands: commands.length,
+    totalCommands: capture.__frameRange
+      ? capture.__frameRange.commandEnd - capture.__frameRange.commandStart
+      : commands.length,
     totalObjects: Object.keys(objects).length,
     objectCounts,
     stats: {
@@ -312,6 +444,30 @@ export function summarize(capture, options) {
     shaders: { shaderModules, vertexShaders, fragmentShaders, computeShaders },
     validationErrorCount: validationErrors.length
   };
+  // The GPU the capture was taken on, and whether it renders in tiles (where
+  // loads, stores and pass count matter most and per-pass timestamps least).
+  summary.gpu = gpuOf(whole);
+  const canvas = captureCanvas(whole);
+  if (canvas) {
+    summary.canvas = canvas;
+  }
+  // Every captured frame, so a change between frames (a resolution change, a
+  // pass that only runs sometimes) is visible. The counts above cover all of
+  // them unless `frame` picked one.
+  const frames = summarizeFrames(whole);
+  summary.frameCount = frames.length;
+  if (frames.length > 1 || hasFrameBoundaries(whole)) {
+    summary.frames = frames;
+  }
+  if (capture.__frameRange) {
+    summary.selectedFrame = capture.__frameRange.index;
+  } else if (frames.length > 1) {
+    summary.framesNote = `The capture has ${frames.length} frames and the counts cover all of them together; pass frame (0 to ${frames.length - 1}) for one.`;
+  }
+  const timing = captureTiming(capture);
+  if (timing) {
+    summary.timing = timing;
+  }
   if (options.includeMethodCounts !== false) {
     summary.methodCounts = methodCounts;
   }
@@ -331,9 +487,17 @@ export function summarize(capture, options) {
       }
       summary.gpuTiming = {
         frameGpuTimeMs: Math.round(total * 1000) / 1000,
-        timedPasses: timed.length,
-        slowestPass: { pass: slowest.pass, label: slowest.label, durationMs: slowest.durationMs }
+        timedPasses: timed.length
       };
+      // Naming a slowest pass means ranking by per-pass GPU ms.
+      if (!timing || timing.reliable) {
+        summary.gpuTiming.slowestPass = { pass: slowest.pass, label: slowest.label, durationMs: slowest.durationMs };
+      } else {
+        summary.gpuTiming.note = "No slowest pass is named: the per-pass timestamps are not reliable (see timing).";
+      }
+      if (!capture.__frameRange && frames.length > 1) {
+        summary.gpuTiming.note = `${summary.gpuTiming.note ? summary.gpuTiming.note + " " : ""}frameGpuTimeMs sums the passes of all ${frames.length} captured frames; frames[].gpuMs has each frame's.`;
+      }
     }
   }
   // Frame budget + CPU/GPU/vsync bound verdict, when the capture carried live
@@ -454,7 +618,10 @@ export function findIssues(capture) {
   // frame GPU time and name its likely bottleneck (fillrate vs fragment-ALU).
   const passInfos = analyzeRenderPasses(capture);
   const timedPasses = passInfos.filter((p) => typeof p.durationMs === "number");
-  if (timedPasses.length) {
+  const passTiming = captureTiming(capture);
+  // Only when the timestamps can be ranked: on a tile-based GPU the spans of
+  // different passes overlap, and a "hotspot" picked from them is noise.
+  if (timedPasses.length && (!passTiming || passTiming.reliable)) {
     const frameGpu = timedPasses.reduce((s, p) => s + p.durationMs, 0);
     let top = timedPasses[0];
     for (const p of timedPasses) {
@@ -505,54 +672,84 @@ function round3(v) {
   return Math.round(num(v) * 1000) / 1000;
 }
 
-// Bytes written per pixel for common render-target formats — the ROP/bandwidth
-// cost proxy for fillrate analysis. Unknown formats assume 4.
-const FORMAT_BYTES = {
-  r8unorm: 1, r8snorm: 1, r8uint: 1, r8sint: 1, stencil8: 1,
-  rg8unorm: 2, rg8snorm: 2, rg8uint: 2, rg8sint: 2,
-  r16uint: 2, r16sint: 2, r16float: 2, depth16unorm: 2,
-  rgba8unorm: 4, "rgba8unorm-srgb": 4, rgba8snorm: 4, rgba8uint: 4, rgba8sint: 4,
-  bgra8unorm: 4, "bgra8unorm-srgb": 4,
-  rg16uint: 4, rg16sint: 4, rg16float: 4,
-  r32uint: 4, r32sint: 4, r32float: 4,
-  rgb10a2unorm: 4, rgb10a2uint: 4, rg11b10ufloat: 4,
-  depth24plus: 4, "depth24plus-stencil8": 4, depth32float: 4,
-  rgba16uint: 8, rgba16sint: 8, rgba16float: 8,
-  rg32uint: 8, rg32sint: 8, rg32float: 8, "depth32float-stencil8": 5,
-  rgba32uint: 16, rgba32sint: 16, rgba32float: 16
-};
+// Bytes per pixel of a render-target format — the ROP/bandwidth cost proxy for
+// fillrate analysis — from the inspector's format table (every color, depth
+// and stencil format). Unknown formats assume 4.
 function formatBytes(fmt) {
-  return (fmt && FORMAT_BYTES[fmt]) || 4;
+  const bytes = fmt ? formatAspectBytes(fmt) : null;
+  return bytes && bytes.known ? bytes.total : 4;
 }
 
-// Resolve a beginRenderPass command's color targets: pixel dimensions, MSAA
-// sample count, target count, and total bytes-per-pixel across all attachments.
-// Returns nulls for anything it can't resolve (pooled/undescribed textures);
-// never throws.
+// The texture record behind an attachment's view (never its resolve target:
+// the pass rasterizes into the view's texture).
+function attachmentTexture(objects, at) {
+  const viewId = at && at.view ? refId(at.view) : null;
+  const view = viewId != null ? objects[String(viewId)] : null;
+  const texId = view ? refId(view.texture) : null;
+  const tex = texId != null ? objects[String(texId)] : null;
+  if (!tex) {
+    return null;
+  }
+  const desc = tex.descriptor || {};
+  const size = desc.size;
+  const mip = num(view.descriptor && view.descriptor.baseMipLevel);
+  const w = num(tex.width) || num(Array.isArray(size) ? size[0] : size && size.width);
+  const h = num(tex.height) || num(Array.isArray(size) ? size[1] : size && size.height) || (w ? 1 : 0);
+  return {
+    width: w ? Math.max(1, w >> mip) : null,
+    height: h ? Math.max(1, h >> mip) : null,
+    sampleCount: num(desc.sampleCount) || 1,
+    format: tex.format || desc.format || ""
+  };
+}
+
+// Resolve a beginRenderPass command's targets: pixel dimensions, MSAA sample
+// count, color target count, and bytes-per-pixel across all attachments — the
+// color targets and the depth-stencil attachment, which is written (and on a
+// tiled GPU loaded and stored) like any other. Returns nulls for anything it
+// can't resolve (pooled/undescribed textures); never throws.
 function resolvePassTarget(objects, beginCmd) {
   const desc = beginCmd && beginCmd.args && beginCmd.args[0];
   const colorAttachments = (desc && desc.colorAttachments) || [];
-  let width = null, height = null, sampleCount = 1, colorTargets = 0, bytesPerPixel = 0;
+  let width = null, height = null, sampleCount = 1, colorTargets = 0;
+  let colorBytesPerPixel = 0, depthBytesPerPixel = 0;
+  const formats = [];
+  const note = (tex) => {
+    if (width == null && tex.width) {
+      width = tex.width;
+      height = tex.height;
+    }
+    sampleCount = Math.max(sampleCount, tex.sampleCount);
+    formats.push(tex.format);
+  };
   for (const at of colorAttachments) {
     if (!at || !at.view) {
       continue;
     }
     colorTargets++;
-    const viewId = refId(at.view);
-    const view = viewId != null ? objects[String(viewId)] : null;
-    const texId = view ? refId(view.texture) : null;
-    const tex = texId != null ? objects[String(texId)] : null;
+    const tex = attachmentTexture(objects, at);
     if (!tex) {
       continue;
     }
-    if (width == null) {
-      width = num(tex.width) || null;
-      height = num(tex.height) || null;
-      sampleCount = num(tex.descriptor && tex.descriptor.sampleCount) || 1;
-    }
-    bytesPerPixel += formatBytes(tex.format || (tex.descriptor && tex.descriptor.format));
+    note(tex);
+    colorBytesPerPixel += formatBytes(tex.format);
   }
-  return { width, height, sampleCount, colorTargets, bytesPerPixel };
+  let depthFormat = null;
+  const ds = desc && desc.depthStencilAttachment;
+  if (ds && ds.view) {
+    const tex = attachmentTexture(objects, ds);
+    if (tex) {
+      note(tex);
+      depthFormat = tex.format;
+      depthBytesPerPixel = formatBytes(tex.format);
+    }
+  }
+  return {
+    width, height, sampleCount, colorTargets,
+    colorBytesPerPixel, depthBytesPerPixel, depthFormat,
+    bytesPerPixel: colorBytesPerPixel + depthBytesPerPixel,
+    formats
+  };
 }
 
 const COMPLEXITY_RANK = { unknown: 0, trivial: 1, moderate: 2, heavy: 3 };
@@ -583,29 +780,40 @@ const FILL_REF = 1920 * 1080 * 8;
 // Per-render-pass performance profile: resolved render-target size/format/MSAA,
 // blend usage, fragment-shader complexity, a relative fill-workload number, and
 // the measured GPU duration when the capture was taken with profilePasses.
+//
+// Passes are returned in the order the GPU executes them — command buffers in
+// submit() order, which is not always the order they were recorded in (a frame
+// can encode several command encoders and submit them differently). `pass` is
+// still the pass's number among the render passes in recorded order, as it
+// always was; `executionIndex` is its place in the returned order.
 export function analyzeRenderPasses(capture) {
   const objects = objectsOf(capture);
   const commands = commandsOf(capture);
-  const passes = [];
-  let cur = null;
-  let passIndex = -1;
+  const canvas = captureCanvas(capture);
+  // Pass numbers follow recorded order, as everywhere else.
+  const passNumber = new Map();
   for (let i = 0; i < commands.length; ++i) {
     const cmd = commands[i];
+    if (cmd && cmd.method === "beginRenderPass") {
+      passNumber.set(i, passNumber.size);
+    }
+  }
+  const passes = [];
+  let cur = null;
+  for (const { command: cmd, index: i } of executionOrder(commands)) {
     if (!cmd || !cmd.method) {
       continue;
     }
     const m = cmd.method;
     if (m === "beginRenderPass") {
-      passIndex++;
       const t = resolvePassTarget(objects, cmd);
       cur = {
-        pass: passIndex,
+        pass: passNumber.get(i),
         label: (cmd.args && cmd.args[0] && cmd.args[0].label) || "",
         beginCommand: i,
         draws: 0,
         durationMs: (typeof cmd.duration === "number") ? cmd.duration : null,
-        width: t.width, height: t.height, sampleCount: t.sampleCount,
-        colorTargets: t.colorTargets, bytesPerPixel: t.bytesPerPixel,
+        target: t,
         blend: false,
         fragment: { bucket: "unknown", textureSamples: 0 },
         seen: new Set()
@@ -649,23 +857,31 @@ export function analyzeRenderPasses(capture) {
       }
     }
   }
-  return passes.map((p) => {
-    const fillPixels = (p.width && p.height) ? p.width * p.height * p.sampleCount : null;
-    const fillWorkload = (fillPixels != null) ? fillPixels * Math.max(1, p.bytesPerPixel) : null;
+  return passes.map((p, executionIndex) => {
+    const t = p.target;
+    const fillPixels = (t.width && t.height) ? t.width * t.height * t.sampleCount : null;
+    const fillWorkload = (fillPixels != null) ? fillPixels * Math.max(1, t.bytesPerPixel) : null;
     const out = {
       pass: p.pass,
+      executionIndex,
       label: p.label,
       beginCommand: p.beginCommand,
       draws: p.draws,
-      target: (p.width && p.height)
-        ? { width: p.width, height: p.height, sampleCount: p.sampleCount,
-            colorTargets: p.colorTargets, bytesPerPixel: p.bytesPerPixel }
+      target: (t.width && t.height)
+        ? { width: t.width, height: t.height, sampleCount: t.sampleCount,
+            colorTargets: t.colorTargets, bytesPerPixel: t.bytesPerPixel,
+            colorBytesPerPixel: t.colorBytesPerPixel, depthBytesPerPixel: t.depthBytesPerPixel,
+            depthFormat: t.depthFormat || undefined }
         : null,
       blend: p.blend,
       fragmentShader: p.fragment.bucket,
       textureSamples: p.fragment.textureSamples,
       fillWorkload
     };
+    // The pass's resolution against the canvas's: 0.5 is a half-resolution pass.
+    if (out.target && canvas && canvas.width > 0) {
+      out.resolutionScale = Math.round(out.target.width / canvas.width * 1000) / 1000;
+    }
     if (p.durationMs != null) {
       out.durationMs = round3(p.durationMs);
     }
@@ -680,7 +896,8 @@ function classifyPassBottleneck(p) {
   }
   if (p.fillWorkload && p.fillWorkload >= FILL_REF) {
     // Cheap/moderate shader + lots of pixels + blend/precision/MSAA = ROP/bandwidth.
-    if (p.blend || (p.target && (p.target.bytesPerPixel >= 8 || p.target.sampleCount > 1))) {
+    // Target precision is the color targets': every pass with depth carries those bytes.
+    if (p.blend || (p.target && ((p.target.colorBytesPerPixel ?? p.target.bytesPerPixel) >= 8 || p.target.sampleCount > 1))) {
       return "fillrate/ROP";
     }
     return "fillrate";
@@ -713,7 +930,7 @@ function describeFill(p) {
     bits.push(`${p.target.width}x${p.target.height}`);
     if (p.target.sampleCount > 1) bits.push(`${p.target.sampleCount}x MSAA`);
     if (p.target.colorTargets > 1) bits.push(`${p.target.colorTargets} targets`);
-    if (p.target.bytesPerPixel >= 8) bits.push(`${p.target.bytesPerPixel}B/px`);
+    if (p.target.bytesPerPixel >= 8) bits.push(`${p.target.bytesPerPixel}B/px${p.target.depthBytesPerPixel ? " incl. depth" : ""}`);
   }
   if (p.blend) bits.push("blend on");
   bits.push(`${p.fragmentShader} shader`);
@@ -723,15 +940,28 @@ function describeFill(p) {
 // Concrete, ranked improvement suggestions from the analysis.
 function buildSuggestions(capture, ctx) {
   const out = [];
-  const { ranked, bound, frameGpuTimeMs } = ctx;
+  const { ranked, bound, frameGpuTimeMs, timing, gpu } = ctx;
+  const timingReliable = !timing || timing.reliable;
 
   if (bound && bound.verdict === "CPU") {
     out.push("CPU/main-thread bound: cut per-frame submission cost — batch draws, use render " +
       "bundles, remove redundant setPipeline/setBindGroup, and avoid creating GPU objects per frame.");
   }
 
+  if (gpu && gpu.tileBased === true) {
+    out.push(`Tile-based GPU (${gpu.family || gpu.vendor}): every render pass loads and stores its attachments ` +
+      "through memory, so pass count and target size matter more than on a desktop GPU. Start from get_render_graph's " +
+      "bandwidth totals and its mergeable-passes / reopened-target / copy-through-pass findings, then get_bottlenecks' " +
+      "hiddenSurfaceRemoval, then ablate_passes on the device.");
+  }
+  if (!timingReliable) {
+    out.push("Per-pass GPU timestamps are not reliable in this capture, so passes are ranked by modeled fill workload " +
+      "(target pixels x bytes per pixel x samples), not GPU ms. To measure what a pass costs on the device, use " +
+      "ablate_passes (no timestamps needed).");
+  }
+
   const top = ranked[0];
-  if (frameGpuTimeMs && top && typeof top.durationMs === "number") {
+  if (timingReliable && frameGpuTimeMs && top && typeof top.durationMs === "number") {
     const who = `"${top.label || `pass ${top.pass}`}"`;
     const share = top.gpuPercent != null ? `${top.gpuPercent}% of GPU time` : "the GPU hotspot";
     if (top.likelyBottleneck && top.likelyBottleneck.indexOf("fillrate") === 0) {
@@ -764,7 +994,14 @@ function buildSuggestions(capture, ctx) {
 // Full performance report for a capture: frame budget + bound verdict, GPU timing,
 // passes ranked by cost with per-pass bottleneck classification, heuristic issues,
 // and concrete suggestions. This is the one-call "diagnose performance" entry point.
-export function analyzePerformance(capture) {
+export function analyzePerformance(capture, options) {
+  options = options || {};
+  const whole = capture;
+  capture = frameView(capture, options.frame);
+  const frames = captureFrames(whole);
+  const timing = captureTiming(capture);
+  const timingReliable = !timing || timing.reliable;
+  const gpu = gpuOf(whole);
   const passInfos = analyzeRenderPasses(capture);
   const timed = passInfos.filter((p) => typeof p.durationMs === "number");
   const frameGpuTimeMs = timed.length
@@ -789,23 +1026,45 @@ export function analyzePerformance(capture) {
     bound = { verdict: "unknown", reason: "capture has GPU timing but no frameStats (CPU/refresh) context" };
   }
 
-  const ranked = [...passInfos].sort((a, b) =>
-    (num(b.durationMs) - num(a.durationMs)) || (num(b.fillWorkload) - num(a.fillWorkload)));
+  // Ranked by measured GPU ms when the timestamps can be ranked; by modeled fill
+  // workload when they can't (or there are none).
+  const byWorkload = (a, b) => num(b.fillWorkload) - num(a.fillWorkload);
+  const ranked = [...passInfos].sort(timingReliable
+    ? (a, b) => (num(b.durationMs) - num(a.durationMs)) || byWorkload(a, b)
+    : byWorkload);
+  const totalWorkload = passInfos.reduce((sum, p) => sum + num(p.fillWorkload), 0);
   for (const p of ranked) {
-    if (frameGpuTimeMs && typeof p.durationMs === "number") {
+    if (timingReliable && frameGpuTimeMs && typeof p.durationMs === "number") {
       p.gpuPercent = Math.round((p.durationMs / frameGpuTimeMs) * 1000) / 10;
+    }
+    if (totalWorkload > 0 && p.fillWorkload != null) {
+      p.workloadPercent = Math.round((p.fillWorkload / totalWorkload) * 1000) / 10;
     }
     p.likelyBottleneck = classifyPassBottleneck(p);
   }
 
-  return {
+  const result = {
+    gpu,
+    frame: capture.__frameRange
+      ? { frame: capture.__frameRange.index, of: frames.length }
+      : (frames.length > 1
+        ? { frame: "all", of: frames.length, note: `The capture has ${frames.length} frames and this covers all of them together; pass frame (0 to ${frames.length - 1}) for one.` }
+        : undefined),
     frameBudget,
     bound,
     gpuTiming: frameGpuTimeMs != null ? { frameGpuTimeMs, timedPasses: timed.length } : null,
+    timing: timing || undefined,
+    rankedBy: !timed.length
+      ? "modeled fill workload (the capture has no pass timings)"
+      : (timingReliable
+        ? "GPU ms"
+        : "modeled fill workload (workloadPercent): the per-pass timestamps are not reliable, so durationMs is shown but not ranked"),
+    passOrderNote: "pass is the render pass's number in recorded order; executionIndex its place in GPU execution (submit) order.",
     passes: ranked.slice(0, 20),
     issues: findIssues(capture),
-    suggestions: buildSuggestions(capture, { ranked, bound, frameGpuTimeMs })
+    suggestions: buildSuggestions(capture, { ranked, bound, frameGpuTimeMs, timing, gpu })
   };
+  return result;
 }
 
 // Paginated, base64-stripped command list, optionally filtered by method.

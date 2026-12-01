@@ -265,6 +265,14 @@ export function createMcpServer(deps) {
   }
 
   const captureIdProp = { type: "string", description: "Capture id (default: most recent)." };
+  // One captured frame of a multi-frame capture, by position.
+  const frameProp = {
+    type: "integer",
+    minimum: 0,
+    description: "Analyze only this captured frame (0 = first; get_capture_summary lists them as frames). " +
+      "Default: every captured frame together. Command indices stay the capture's."
+  };
+  const frameArg = (args) => (Number.isInteger(args.frame) ? args.frame : undefined);
 
   const tools = [
     {
@@ -426,11 +434,18 @@ export function createMcpServer(deps) {
         "heuristic performance/correctness issues. When the capture was taken with " +
         "profilePasses:true it also includes gpuTiming (per-frame GPU time, slowest pass); " +
         "when taken from a live page it includes frameBudget with a CPU/GPU/vsync bound " +
-        "verdict. For a focused performance report, use analyze_performance instead.",
+        "verdict. Also: gpu { vendor, architecture, tileBased } (the adapter the capture was taken on; " +
+        "tileBased is true for Apple, Arm Mali, Qualcomm Adreno and PowerVR, null when the adapter " +
+        "info doesn't say), canvas (drawing-buffer size, CSS size and devicePixelRatio), timing " +
+        "{ reliable, reason } (whether the per-pass timestamps can be ranked at all: on a tile-based GPU " +
+        "they overlap), and, for a multi-frame capture, frames: each captured frame's command range, " +
+        "pass and draw counts, GPU ms and main render-target resolution, so a change between frames is " +
+        "visible. For a focused performance report, use analyze_performance instead.",
       inputSchema: {
         type: "object",
         properties: {
           captureId: { type: "string", description: "Capture id (default: most recent)." },
+          frame: frameProp,
           includeMethodCounts: { type: "boolean", description: "Include the per-method command counts map (default true)." },
           includePasses: { type: "boolean", description: "Include the per-pass breakdown (label, command range, draw/dispatch/bind counts) grouped by render/compute pass (default true)." },
           includeIssues: { type: "boolean", description: "Include heuristic performance/correctness issues (default true)." }
@@ -444,12 +459,17 @@ export function createMcpServer(deps) {
         "CPU/refresh context and profilePasses:true for GPU time), render passes ranked by GPU time " +
         "(or fill workload when untimed) each annotated with render-target size/format/MSAA, blend " +
         "usage, fragment-shader complexity, and a likely bottleneck (fillrate/ROP vs fragment-ALU), " +
-        "plus heuristic issues and ranked suggestions. Best paired with a capture taken via " +
+        "plus heuristic issues and ranked suggestions. Passes are listed in rank order with their " +
+        "executionIndex (GPU submit order) and resolutionScale (target width / canvas width). When the " +
+        "per-pass timestamps are not reliable (timing.reliable false: overlapping pass spans, as on " +
+        "Apple and other tile-based GPUs, or quantized timestamps) passes are ranked by modeled fill " +
+        "workload instead of GPU ms and rankedBy says so. Best paired with a capture taken via " +
         "capture_frames({ profilePasses: true, payloads: \"none\" }).",
       inputSchema: {
         type: "object",
         properties: {
-          captureId: { type: "string", description: "Capture id (default: most recent)." }
+          captureId: { type: "string", description: "Capture id (default: most recent)." },
+          frame: frameProp
         }
       }
     },
@@ -610,9 +630,13 @@ export function createMcpServer(deps) {
         "capture) and return aggregates: frame rate (fps), average and worst frame time, dropped " +
         "frames, CPU submit time (main-thread cost per frame), the estimated display refresh interval, " +
         "and a CPU-vs-GPU/vsync bound verdict. Use this to tell whether a page is dropping frames and " +
-        "whether it's CPU/main-thread bound; GPU time is not measured live, so a non-CPU verdict reads " +
-        "\"GPU/vsync\" — take a capture with profilePasses:true to measure GPU time and confirm. " +
-        "Requires the page's rendering loop to use requestAnimationFrame.",
+        "whether it's CPU/main-thread bound. Per-pass GPU time is not measured live, so a non-CPU verdict " +
+        "reads \"GPU/vsync\" — take a capture with profilePasses:true to measure it. What is measured " +
+        "live, without timestamp queries, is gpuLatencyMs { mean, p50, p90 }: the time from each frame's " +
+        "last queue.submit() to queue.onSubmittedWorkDone() resolving. It is not capped by vsync and " +
+        "includes the GPU-process round trip, so it is an upper bound on the frame's GPU time (compare " +
+        "it between runs rather than reading it as GPU ms); frameIntervalMs has the same statistics for " +
+        "the frame interval. Requires the page's rendering loop to use requestAnimationFrame.",
       inputSchema: {
         type: "object",
         properties: {
@@ -622,16 +646,66 @@ export function createMcpServer(deps) {
       }
     },
     {
+      name: "ablate_passes",
+      description: "Measure what render passes cost ON THE DEVICE, without timestamp queries, by turning " +
+        "part of a pass off on the live page and seeing how much faster the frame gets. Use it where " +
+        "per-pass timestamps can't be trusted (Apple and other tile-based GPUs, where pass timestamps " +
+        "overlap). For the pass selected by label (or, with no pass given, every labeled render pass in " +
+        "turn) it measures two modes against the unmodified page, interleaved in alternating blocks so " +
+        "drift cancels: \"scissor\" gives the pass a 1x1 scissor rect (its fragment cost goes; vertex " +
+        "work, loads and stores stay) and \"skip-draws\" drops its draw calls (only its attachment " +
+        "loads/stores and fixed overhead stay). Each pass gets a classification: fragment-bound " +
+        "(scissoring saves most of what dropping the draws saves), geometry-bound (dropping the draws " +
+        "helps, scissoring doesn't), mixed, or bandwidth/fixed (neither helps: what the pass costs is " +
+        "its load/store, or it is cheap). Two metrics are reported per mode, as baseline, ablated and " +
+        "saved (baseline - ablated median, with noiseMs, the threshold it has to exceed, and significant): frameIntervalMs, which vsync caps " +
+        "(a page already at its refresh rate shows no change), and gpuLatencyMs (last queue.submit() to " +
+        "onSubmittedWorkDone()), which vsync does not cap — that is why both are given; vsyncCapped " +
+        "says when only the latency can move. The page renders WRONG IMAGES while this runs (a pass's " +
+        "output is missing) and is restored when it ends, fails, or the page disconnects. A run takes " +
+        "about 5 seconds per pass at 60 fps with the defaults. Removing a pass's output can change what " +
+        "later passes cost, so read a saving as the pass plus its downstream effect.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          pageId: { type: "string", description: "Page to measure. Optional when exactly one page is connected." },
+          pass: {
+            type: "string",
+            description: "Render pass label: an exact label if a pass has it, otherwise a regular expression; " +
+              "every pass it matches is ablated together as one. Default: each labeled render pass in turn."
+          },
+          modes: {
+            type: "array",
+            items: { type: "string", enum: ["scissor", "skip-draws"] },
+            description: "Default both, which the classification needs."
+          },
+          frames: { type: "integer", description: "Frames measured per mode, and as many of baseline (default 60).", minimum: 4, maximum: 600 },
+          warmupFrames: { type: "integer", description: "Frames rendered first, unmeasured (default 20).", minimum: 0, maximum: 600 },
+          blockFrames: { type: "integer", description: "Frames per interleaved baseline/ablated block (default 10); 3 more are skipped at the start of each block.", minimum: 2 },
+          maxPasses: { type: "integer", description: "With no pass given: ablate at most this many labeled passes (default 12).", minimum: 1, maximum: 64 }
+        }
+      }
+    },
+    {
       name: "get_render_graph",
       description: "The capture's render graph: its passes in GPU execution order (command buffers in " +
         "submit() order), what each reads and writes, which passes each depends on, the critical path, " +
         "resources read before anything in the capture wrote them, and dependency findings (results " +
         "nothing reads, results overwritten before being read, reads of discarded attachments, MSAA " +
-        "stores, mergeable passes).",
+        "stores, mergeable passes, reopened targets, copy-through passes). Each render pass lists its " +
+        "attachments with the raw loadOp/storeOp, format, size, sampleCount, resolve flag and the bytes " +
+        "it loads and stores (pixels x bytes per pixel x samples), plus its resolutionScale (target " +
+        "width / canvas width); bandwidth totals them for the frame, in bytes and in full-screen " +
+        "equivalents of the canvas, with the count and list of full-screen passes. That bandwidth model " +
+        "is deterministic, which makes it the first thing to read on a tile-based GPU (gpu.tileBased), " +
+        "where every load and store is a copy and the bandwidth findings are raised one severity level. " +
+        "Findings carry bytes and details (for mergeable-passes: the pair, bytes saved and which passes " +
+        "in between would have to move; for reopened-target: the reload bytes and the reason).",
       inputSchema: {
         type: "object",
         properties: {
           captureId: captureIdProp,
+          frame: frameProp,
           includeResources: { type: "boolean", description: "Include the per-resource lifetime list (default true)." }
         }
       }
@@ -640,12 +714,16 @@ export function createMcpServer(deps) {
       name: "get_frame_issues",
       description: "The Frame Issues report: performance and correctness rules checked over the capture " +
         "(pipelines created mid-frame, per-frame resource and bind group creation, fragmented writeBuffer " +
-        "calls, redundant state, tiny draws, small dispatches, empty passes, unread results, and more), " +
-        "most severe first, each with the command indices it flags.",
+        "calls, redundant state, tiny draws, small dispatches, empty passes, unread results, mergeable " +
+        "passes, reopened targets, copy-through passes, and the hidden-surface-removal rules " +
+        "opaque-after-alpha-test, discard-in-opaque-pass and bound-never-written), most severe first, " +
+        "each with the command indices it flags. On a tile-based GPU (gpu.tileBased) the bandwidth and " +
+        "hidden-surface-removal rules are raised one severity level.",
       inputSchema: {
         type: "object",
         properties: {
           captureId: captureIdProp,
+          frame: frameProp,
           severity: { type: "string", enum: ["high", "medium", "low", "info"], description: "Only findings at least this severe." },
           rule: { type: "string", description: "Only findings of this rule (the result's rules lists them)." },
           limit: { type: "integer", description: "Max findings (default 100).", minimum: 1 }
@@ -755,11 +833,18 @@ export function createMcpServer(deps) {
         "primitives, rasterized and depth/stencil-surviving fragments, overdraw, pixels per primitive, " +
         "rejection rate and target formats, with a verdict per pass and ranked findings (tiny triangles, " +
         "high overdraw, fragments shaded then rejected, heavy render targets, heavy compute). The fragment " +
-        "counts are measured by GPU replay when a browser is running (launch_browser).",
+        "counts are measured by GPU replay when a browser is running (launch_browser). Each render pass " +
+        "also has hiddenSurfaceRemoval: the share of its draws (and, when measured, of its rasterized " +
+        "fragments) whose fragment shader can discard or write frag_depth (found in the shader's syntax " +
+        "tree, from the entry point) or whose pipeline uses alpha-to-coverage — draws a tile-based GPU " +
+        "can't skip when hidden — with the findings opaque-after-alpha-test, discard-in-opaque-pass and " +
+        "bound-never-written. When the per-pass timestamps are not reliable (timing.reliable false) " +
+        "passes are weighed by modeled workload (workloadShare) instead of GPU ms and rankedBy says so.",
       inputSchema: {
         type: "object",
         properties: {
           captureId: captureIdProp,
+          frame: frameProp,
           measure: { type: "boolean", description: "Measure fragment counts on the GPU (default: when a browser is connected)." }
         }
       }
@@ -768,7 +853,9 @@ export function createMcpServer(deps) {
       name: "compare_captures",
       description: "Compare two captures, e.g. before and after a change: GPU time (with profilePasses), " +
         "passes added, removed or changed in draws and GPU time, command and object count changes, " +
-        "shaders whose code changed, and Frame Issues rule counts.",
+        "shaders whose code changed, and Frame Issues rule counts. Also the modeled bandwidth: the " +
+        "change in bytes loaded, stored and copied and in full-screen equivalents for the frame, and per " +
+        "pass (bandwidthBytes) — a comparison that needs no timings.",
       inputSchema: {
         type: "object",
         properties: {
@@ -932,14 +1019,15 @@ export function createMcpServer(deps) {
         summary: summarize(json, {
           includeMethodCounts: args.includeMethodCounts,
           includePasses: args.includePasses,
-          includeIssues: args.includeIssues
+          includeIssues: args.includeIssues,
+          frame: frameArg(args)
         })
       };
     },
 
     analyze_performance: async (args) => {
       const { id, json } = resolveCapture(args);
-      return { captureId: id, performance: analyzePerformance(json) };
+      return { captureId: id, performance: analyzePerformance(json, { frame: frameArg(args) }) };
     },
 
     get_commands: async (args) => {
@@ -1009,14 +1097,30 @@ export function createMcpServer(deps) {
       });
     },
 
+    ablate_passes: async (args) => {
+      const result = await bridge.requestAblatePasses({
+        pageId: args.pageId,
+        pass: args.pass,
+        modes: args.modes,
+        frames: args.frames,
+        warmupFrames: args.warmupFrames,
+        blockFrames: args.blockFrames,
+        maxPasses: args.maxPasses
+      });
+      // The bridge message's envelope is not part of the result.
+      delete result.type;
+      delete result.requestId;
+      return result;
+    },
+
     get_render_graph: async (args) => {
       const { id, session, lib } = await resolveSession(args);
-      return { captureId: id, ...lib.getRenderGraph(session, { includeResources: args.includeResources !== false }) };
+      return { captureId: id, ...lib.getRenderGraph(session, { includeResources: args.includeResources !== false, frame: frameArg(args) }) };
     },
 
     get_frame_issues: async (args) => {
       const { id, session, lib } = await resolveSession(args);
-      return { captureId: id, ...lib.getFrameIssues(session, { severity: args.severity, rule: args.rule, limit: args.limit }) };
+      return { captureId: id, ...lib.getFrameIssues(session, { severity: args.severity, rule: args.rule, limit: args.limit, frame: frameArg(args) }) };
     },
 
     get_pixel_history: async (args) => {
@@ -1068,9 +1172,9 @@ export function createMcpServer(deps) {
       const { id, session, lib } = await resolveSession(args);
       const measure = args.measure ?? browser.isConnected();
       if (measure) {
-        return { captureId: id, ...(await runReplay(id, "bottlenecks", {})) };
+        return { captureId: id, ...(await runReplay(id, "bottlenecks", { frame: frameArg(args) })) };
       }
-      return { captureId: id, ...(await lib.getBottlenecks(session, null)) };
+      return { captureId: id, ...(await lib.getBottlenecks(session, null, { frame: frameArg(args) })) };
     },
 
     compare_captures: async (args) => {

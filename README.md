@@ -1,6 +1,6 @@
 # WebGPU Inspector
 
-[Inspect](docs/inspect.md) . [Capture](docs/capture.md) . [Record](docs/record.md) . [Shader Debugger](docs/shader_debugger.md) . [Shader Flame Graph](docs/shader_flame_graph.md)
+[Inspect](docs/inspect.md) . [Capture](docs/capture.md) . [Record](docs/record.md) . [Shader Debugger](docs/shader_debugger.md) . [Shader Flame Graph](docs/shader_flame_graph.md) . [Tile-Based GPUs](docs/tile_gpu.md)
 
 * [Introduction](#introduction)
 * [Developer Tools Window](#developer-tools-window)
@@ -32,6 +32,10 @@ WebGPU Inspector includes three tools:
 * **[Inspect](docs/inspect.md)** — a live view of every GPU object on the page. Inspect their details, plot frame times (with CPU submit and GPU time), detect dropped frames and whether the frame is CPU- or GPU-bound, plot object allocations over time, inspect textures, and [edit](docs/inspect.md#editing-shaders) shaders live on the page.
 * **[Capture](docs/capture.md)** — records the GPU commands used to render a frame, with render pass output images, textures, buffer data, and render state, letting you inspect details about each command, including the storage and uniform buffers used for draw and dispatch calls. Includes the ability to interactively [debug shaders](docs/shader_debugger.md).
 * **[Record](docs/record.md)** — records all GPU commands and data used to render a set of frames, generating a self-contained HTML or binary file that can play back the render or be used for bug reports.
+
+Guides:
+
+* **[Diagnosing a Tile-Based GPU](docs/tile_gpu.md)** — what to look at, in order, when an app runs poorly on Apple silicon or a mobile GPU: render-target bandwidth, passes that could be merged, hidden-surface removal, and measuring on the device without per-pass timestamps.
 
 <a href="docs/images/webgpu_inspector_screen.png">
 <img src="docs/images/webgpu_inspector_screen.png" style="width: 512px; border-radius: 10px; box-shadow: 3px 3px 10px rgba(0,0,0,0.5);">

@@ -4,6 +4,7 @@ import { TextureFormatInfo } from "./utils/texture_format_info.js";
 import { TextureUtils } from "./utils/texture_utils.js";
 import { Actions, PanelActions } from "./utils/actions.js";
 import { RollingAverage } from "./utils/rolling_average.js";
+import { runPassAblation, summarizeSamples } from "./utils/pass_ablation.js";
 import { alignTo } from "./utils/align.js";
 import { LocalCaptureStore } from "./utils/local_capture.js";
 import { encodeCaptureBinaryParts } from "./utils/capture_binary.js";
@@ -147,6 +148,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       this._syntheticFrameScheduled = false;
       this._syntheticFrameTime = 0;
       this._lastFrameTime = 0;
+      // Per-frame sampling of the frame interval and GPU latency, null except
+      // while something asked for it (see _startFrameSampling).
+      this._frameSampler = null;
       this._captureFrameRequest = false;
       this._errorChecking = 1;
       // See the bindGroupErrorScopes accessor. Off by default.
@@ -1145,6 +1149,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         "serial": this._captureSerial,
         "count": commands.length,
         batches,
+        "frameStarts": this._frameCaptureStarts,
         "deferredTextures": this._takeDeferredTextures()
       });
       for (let i = 0; i < commands.length; i += maxFrameCount) {
@@ -1798,6 +1803,11 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
       if (method === "submit") {
         this._frameSubmitCount++;
+        if (this._frameSampler) {
+          // The frame's last submit is where its GPU latency is measured from.
+          this._frameSampler.submitTime = performance.now();
+          this._frameSampler.queue = object;
+        }
         this._noteSubmit();
         this.disableRecording();
 
@@ -2813,10 +2823,119 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       return this._frameRate;
     }
 
+    // Begin sampling, per rendered frame, the frame interval and the GPU latency:
+    // the time from the frame's last queue.submit() to queue.onSubmittedWorkDone()
+    // resolving. Neither needs timestamp queries, so both work where per-pass
+    // timestamps don't (they overlap on tile-based GPUs). It is not left on:
+    // onSubmittedWorkDone costs a GPU-process round trip and a promise per frame.
+    // Callers share one sampler (counted); each reads the slots of the frames it
+    // waited for. Returns { frames, intervals[], latencies[], pending, listeners }.
+    _startFrameSampling() {
+      if (!this._frameSampler) {
+        this._frameSampler = {
+          refs: 0,
+          frames: 0,          // rendered frames seen; a frame's slot is its index
+          intervals: [],      // slot -> ms since the previous frame's rAF tick
+          latencies: [],      // slot -> ms from last submit to work done
+          pending: 0,         // latencies not resolved yet
+          listeners: new Set(),
+          submitTime: 0,
+          queue: null
+        };
+      }
+      this._frameSampler.refs++;
+      return this._frameSampler;
+    }
+
+    _stopFrameSampling() {
+      const sampler = this._frameSampler;
+      if (sampler && --sampler.refs <= 0) {
+        this._frameSampler = null;
+      }
+    }
+
+    // Called from _frameEnd for each rendered frame while sampling is on.
+    _sampleFrame(deltaTime) {
+      const sampler = this._frameSampler;
+      const slot = sampler.frames++;
+      sampler.intervals[slot] = deltaTime > 0 ? deltaTime : undefined;
+      const queue = sampler.queue;
+      const submitTime = sampler.submitTime;
+      sampler.queue = null;
+      if (queue && submitTime > 0) {
+        sampler.pending++;
+        try {
+          queue.onSubmittedWorkDone().then(() => {
+            sampler.latencies[slot] = performance.now() - submitTime;
+            sampler.pending--;
+          }, () => {
+            sampler.pending--;
+          });
+        } catch (e) {
+          sampler.pending--;
+        }
+      }
+      for (const listener of [...sampler.listeners]) {
+        try {
+          listener(slot);
+        } catch (e) {
+          console.error(e);
+        }
+      }
+    }
+
+    // Sample the frame interval and GPU latency of the frames rendered in the next
+    // `durationMs`, as { frameIntervalMs, gpuLatencyMs } of { mean, p50, p90,
+    // samples } (null when no frame was sampled). Used by the bridge's frameStats.
+    measureFrameTimes(durationMs) {
+      const sampler = this._startFrameSampling();
+      const first = sampler.frames;
+      const stats = (values) => {
+        const s = summarizeSamples(values);
+        return s ? { mean: s.mean, p50: s.median, p90: s.p90, samples: s.n } : null;
+      };
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          const last = sampler.frames;
+          // The last frames' work may not be done yet; give it a moment.
+          const deadline = performance.now() + 500;
+          const finish = () => {
+            if (sampler.pending > 0 && performance.now() < deadline) {
+              setTimeout(finish, 10);
+              return;
+            }
+            this._stopFrameSampling();
+            resolve({
+              frameIntervalMs: stats(sampler.intervals.slice(first, last)),
+              gpuLatencyMs: stats(sampler.latencies.slice(first, last))
+            });
+          };
+          finish();
+        }, durationMs);
+      });
+    }
+
+    // Measure what render passes cost on this device by ablating them on the live
+    // page: see src/utils/pass_ablation.js for the method and `options`. The page
+    // renders wrong images while it runs and is restored when it ends, fails or
+    // is cancelled (options.isCancelled).
+    ablatePasses(options) {
+      if (!this._gpuWrapper) {
+        return Promise.reject(new Error("WebGPU Inspector: call initialize() before ablatePasses()"));
+      }
+      return runPassAblation({
+        wrapper: this._gpuWrapper,
+        startSampling: () => this._startFrameSampling(),
+        stopSampling: () => this._stopFrameSampling(),
+        refreshMs: () => this._refreshPeriod || 0
+      }, options);
+    }
+
     // Snapshot of live frame-health metrics. Shared by the capture metadata
     // (frameStats, so a capture carries its CPU/vsync context) and the live bridge
-    // frameStats request. gpu time is intentionally absent — it's only measured during
-    // a timestamp capture, not continuously.
+    // frameStats request. GPU time is intentionally absent: per-pass GPU time is only
+    // measured during a timestamp capture, and the GPU latency of a frame only while
+    // something is sampling it (measureFrameTimes), not continuously.
     getFrameStats() {
       const frameRate = this._hudFrameRate();
       const buf = frameRate.buffer;
@@ -2944,11 +3063,16 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     _takeFrameCaptureCommands() {
       const frames = this._frameCaptureCommands;
       this._frameCaptureCommands = [];
+      // Where each frame starts in the flat list, sent with CaptureFrameResults
+      // so a multi-frame capture can be taken apart again.
+      this._frameCaptureStarts = [0];
       if (frames.length === 1) {
         return frames[0];
       }
       let total = 0;
+      this._frameCaptureStarts = [];
       for (let i = 0; i < frames.length; ++i) {
+        this._frameCaptureStarts.push(total);
         total += frames[i].length;
       }
       const commands = new Array(total);
@@ -2969,6 +3093,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
       const batches = Math.ceil(commands.length / maxFrameCount);
       this._postMessage({ "action": Actions.CaptureFrameResults, "frame": this._frameIndex, "serial": this._captureSerial, "count": commands.length, "batches": batches,
+        "frameStarts": this._frameCaptureStarts,
         "deferredTextures": this._takeDeferredTextures() });
 
       for (let i = 0; i < commands.length; i += maxFrameCount) {
@@ -3026,6 +3151,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           // An async callback from an earlier frame resolving after a newer frame started;
           // fall back to the interval between rendered frames.
           deltaTime = time - this._lastFrameTime;
+        }
+        if (this._frameSampler) {
+          this._sampleFrame(this._previousRafTimestamp !== 0 ? deltaTime : 0);
         }
         if (this._previousRafTimestamp !== 0 && deltaTime > 0) {
           this._frameRate.add(deltaTime);
@@ -3311,6 +3439,56 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       return false;
     }
 
+    // Add what a capture's analyses need to know of a canvas to its context's
+    // record: the drawing-buffer size and, for a canvas that is laid out, its CSS
+    // size and the device pixel ratio (render resolution = CSS size x DPR x the
+    // app's own scale). Only an HTMLCanvasElement has a layout: an OffscreenCanvas
+    // has neither clientWidth nor a document, and a worker has no HTMLCanvasElement
+    // at all.
+    _describeCanvas(canvas, descriptor) {
+      if (!canvas) {
+        return;
+      }
+      // Include the canvas element id, if one was set, to help identify which
+      // canvas this context belongs to in the inspector panel.
+      if (canvas.id) {
+        descriptor.canvasId = canvas.id;
+      }
+      descriptor.width = canvas.width;
+      descriptor.height = canvas.height;
+      if (typeof HTMLCanvasElement !== "undefined" && canvas instanceof HTMLCanvasElement) {
+        descriptor.cssWidth = canvas.clientWidth;
+        descriptor.cssHeight = canvas.clientHeight;
+        if (typeof self.devicePixelRatio === "number") {
+          descriptor.devicePixelRatio = self.devicePixelRatio;
+        }
+      }
+    }
+
+    // configure() is usually called once, before the page sizes its canvas, so the
+    // size recorded there is often the 300x150 default. While a capture records,
+    // re-send the context's record when the canvas no longer matches it.
+    _refreshCanvasContext(context) {
+      const previous = context.__canvasDescriptor;
+      if (!previous || !context.canvas) {
+        return;
+      }
+      const descriptor = { ...previous };
+      this._describeCanvas(context.canvas, descriptor);
+      let descriptorStr = null;
+      try {
+        descriptorStr = JSON.stringify(descriptor);
+      } catch (e) {
+        return;
+      }
+      if (descriptorStr === context.__canvasDescriptorStr) {
+        return;
+      }
+      context.__canvasDescriptor = descriptor;
+      context.__canvasDescriptorStr = descriptorStr;
+      this._sendAddObjectMessage(context.__id, context.__device?.__id ?? 0, "CanvasContext", descriptorStr, undefined);
+    }
+
     _sendAddObjectMessage(id, parent, type, descriptor, stacktrace, pending) {
       this._postMessage({ "action": Actions.AddObject, id, parent, type, descriptor, stacktrace, pending });
     }
@@ -3404,6 +3582,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           const infoStr = JSON.stringify(info);
           this._sendAddObjectMessage(id, parent, "Texture", infoStr, stacktrace);
         }
+        if (this._captureFrameRequest) {
+          this._refreshCanvasContext(object);
+        }
       } else if (method === "configure" && object instanceof GPUCanvasContext) {
         // Capture the WebGPU canvas context configuration so it can be inspected
         // in the devtools panel. There may be more than one canvas, and configure
@@ -3415,22 +3596,17 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         }
         const id = object.__id;
         const descriptor = this._duplicateObject(args[0], true) ?? {};
-        const canvas = object.canvas;
-        if (canvas) {
-          // Include the canvas element id, if one was set, to help identify which
-          // canvas this context belongs to in the inspector panel.
-          if (canvas.id) {
-            descriptor.canvasId = canvas.id;
-          }
-          descriptor.width = canvas.width;
-          descriptor.height = canvas.height;
-        }
+        this._describeCanvas(object.canvas, descriptor);
         let descriptorStr = null;
         try {
           descriptorStr = JSON.stringify(descriptor);
         } catch (e) {
           console.log(e.message);
         }
+        // Kept so a capture can re-send the record when the canvas has changed
+        // size since (see _refreshCanvasContext).
+        object.__canvasDescriptor = descriptor;
+        object.__canvasDescriptorStr = descriptorStr;
         // Parent the configuration to the device it was configured with.
         this._sendAddObjectMessage(id, args[0]?.device?.__id ?? 0, "CanvasContext", descriptorStr, stacktrace);
       } else if (method === "createView") {

@@ -35,6 +35,13 @@
  * tested; render_graph_view.js renders what it returns.
  */
 
+import { executionOrder, formatByteSize, raiseSeverity } from "./capture_model.js";
+import { attachmentBandwidth, copyBandwidth, sumAttachments } from "./bandwidth.js";
+
+// The walk over the capture is in execution order; exported from here too,
+// where it used to live.
+export { executionOrder };
+
 const DRAW_METHODS = new Set(["draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect"]);
 const DISPATCH_METHODS = new Set(["dispatchWorkgroups", "dispatchWorkgroupsIndirect"]);
 const TRANSFER_METHODS = new Set(["copyBufferToBuffer", "copyBufferToTexture", "copyTextureToBuffer",
@@ -54,6 +61,10 @@ const GPU_BUFFER_USAGE_STORAGE = 0x0080;
 // A texture view reads every subresource it covers; past this many the edges
 // are capped so a huge texture array can't blow up the graph.
 const MAX_VIEW_SUBRESOURCES = 256;
+
+// How many of a pass's draws are kept for the rules that look at its shape
+// (a pass with one full-target draw); they only need to tell one from many.
+const MAX_DRAW_LIST = 2;
 
 /**
  * Walk a capture's command list, in execution order, into one RawPass per
@@ -113,6 +124,11 @@ export function collectFramePasses(commands, resolver) {
         accesses: [],
         unresolvedReads: 0,
         state: _newPassState(),
+        // Render passes: what each attachment loads and stores (bandwidth.js),
+        // and the pass's first draws, for the rules that look at a pass's shape.
+        attachments: [],
+        drawList: [],
+        usesBundles: false,
       };
       if (render) {
         renderIndex++;
@@ -130,6 +146,7 @@ export function collectFramePasses(commands, resolver) {
       }
       _applyPassCommand(ctx, current, current.state, command);
       if (method === "executeBundles") {
+        current.usesBundles = true;
         for (const ref of args[0] ?? []) {
           const bundleCommands = ctx.getBundleCommands(ref?.__id);
           if (!bundleCommands) {
@@ -168,6 +185,7 @@ export function collectFramePasses(commands, resolver) {
         unresolvedReads: 0,
       };
       ctx.addTransferAccesses(pass, command);
+      pass.copyBytes = copyBandwidth(method, args, (id) => ctx.getObject(id))?.bytes ?? 0;
       if (pass.accesses.length) {
         const target = pass.accesses.find((a) => a.mode !== "read") ?? pass.accesses[0];
         pass.label = `${method} → ${target.resource.label}`;
@@ -192,97 +210,6 @@ export function collectFramePasses(commands, resolver) {
   return { passes, warnings };
 }
 
-/**
- * The frame's commands in the order the GPU executes them: queue writes where
- * they were issued, and each command encoder's commands at the submit() that
- * carries its command buffer. Encoders that were never submitted within the
- * capture follow at the end.
- * @returns {Array<{command:Object, index:number}>}
- */
-export function executionOrder(commands, warn) {
-  const passToEncoder = new Map();
-  const encoderCommands = new Map();
-  const commandBufferToEncoder = new Map();
-  const submitted = new Set();
-  const ordered = [];
-  let sawSubmit = false;
-
-  const segment = (encoderId) => {
-    let list = encoderCommands.get(encoderId);
-    if (!list) {
-      list = [];
-      encoderCommands.set(encoderId, list);
-    }
-    return list;
-  };
-
-  for (let index = 0; index < commands.length; ++index) {
-    const command = commands[index];
-    if (!command) {
-      continue;
-    }
-    const method = command.method;
-    const cls = command.class;
-    const entry = { command, index };
-
-    if (method === "createCommandEncoder") {
-      segment(command.result);
-    } else if (method === "beginRenderPass" || method === "beginComputePass") {
-      passToEncoder.set(command.result, command.object);
-      segment(command.object).push(entry);
-    } else if (cls === "GPURenderPassEncoder" || cls === "GPUComputePassEncoder") {
-      const encoderId = passToEncoder.get(command.object);
-      if (encoderId !== undefined) {
-        segment(encoderId).push(entry);
-      } else {
-        ordered.push(entry);
-      }
-    } else if (cls === "GPUCommandEncoder") {
-      if (method === "finish") {
-        commandBufferToEncoder.set(command.result, command.object);
-      } else {
-        segment(command.object).push(entry);
-      }
-    } else if (cls === "GPUQueue") {
-      if (method === "submit") {
-        sawSubmit = true;
-        for (const ref of command.args?.[0] ?? []) {
-          const encoderId = commandBufferToEncoder.get(ref?.__id);
-          if (encoderId === undefined || submitted.has(encoderId)) {
-            continue;
-          }
-          submitted.add(encoderId);
-          ordered.push(...(encoderCommands.get(encoderId) ?? []));
-        }
-      } else {
-        ordered.push(entry);
-      }
-    } else if (method === "executeBundles" || DRAW_METHODS.has(method) || DISPATCH_METHODS.has(method) ||
-               TRANSFER_METHODS.has(method) || HOST_WRITE_METHODS.has(method)) {
-      // A record without a class (an older capture format): keep it in place.
-      ordered.push(entry);
-    }
-  }
-
-  if (!sawSubmit) {
-    // Without submits there is no execution order to recover; command order
-    // is the best available.
-    return commands.map((command, index) => ({ command, index })).filter((e) => e.command);
-  }
-
-  let pending = 0;
-  for (const [encoderId, list] of encoderCommands) {
-    if (!submitted.has(encoderId) && list.length) {
-      pending++;
-      ordered.push(...list);
-    }
-  }
-  if (pending) {
-    warn?.(`${pending} command encoder${pending === 1 ? " was" : "s were"} not submitted within the capture; ${pending === 1 ? "its" : "their"} passes are placed after the submitted ones.`);
-  }
-  return ordered;
-}
-
 function _newPassState() {
   return { pipeline: undefined, bindGroups: [], vertexBuffers: [], indexBuffer: null };
 }
@@ -300,6 +227,9 @@ function _applyPassCommand(ctx, pass, state, command) {
     state.indexBuffer = args[0]?.__id;
   } else if (DRAW_METHODS.has(method) || DISPATCH_METHODS.has(method)) {
     pass.draws++;
+    if (DRAW_METHODS.has(method) && pass.drawList && pass.drawList.length < MAX_DRAW_LIST) {
+      pass.drawList.push(ctx.drawInfo(method, args, state.pipeline));
+    }
     ctx.addPipelineAccesses(pass, state, method);
     if (method.endsWith("Indirect")) {
       ctx.addIndirectAccess(pass, args[0]?.__id);
@@ -357,6 +287,20 @@ class _Resolver {
 
   getBundleCommands(id) {
     return id === undefined ? null : this._getBundleCommands(id);
+  }
+
+  /** What the shape rules need of one draw: its size and whether it uses depth. */
+  drawInfo(method, args, pipelineId) {
+    const indirect = method.endsWith("Indirect");
+    const depthStencil = this.getObject(pipelineId)?.descriptor?.depthStencil;
+    return {
+      method,
+      count: indirect ? null : (typeof args[0] === "number" ? args[0] : null),
+      instances: indirect ? null : (args[1] ?? 1),
+      pipeline: pipelineId,
+      usesDepth: !!depthStencil && (!!depthStencil.depthWriteEnabled ||
+        (depthStencil.depthCompare !== undefined && depthStencil.depthCompare !== "always")),
+    };
   }
 
   // --------------------------------------------------------------- resources
@@ -490,7 +434,9 @@ class _Resolver {
   // ---------------------------------------------------------------- accesses
 
   addAttachmentAccesses(pass, descriptor) {
-    for (const attachment of descriptor?.colorAttachments ?? []) {
+    const colorAttachments = descriptor?.colorAttachments ?? [];
+    for (let index = 0; index < colorAttachments.length; ++index) {
+      const attachment = colorAttachments[index];
       if (!attachment) {
         continue;
       }
@@ -502,6 +448,16 @@ class _Resolver {
       const resolveTarget = attachment.resolveTarget ? this.resolveView(attachment.resolveTarget) : null;
       const [resource] = this.viewSubresources(target.texture, target.viewDescriptor, { singleMip: true });
       const load = attachment.loadOp === "load";
+      const info = attachmentBandwidth({
+        kind: "color",
+        index,
+        attachment,
+        texture: target.texture,
+        viewDescriptor: target.viewDescriptor,
+        resolveTexture: resolveTarget?.texture,
+      });
+      info.resource = resource;
+      pass.attachments.push(info);
       pass.accesses.push({
         resource,
         mode: load ? "readwrite" : "write",
@@ -513,6 +469,7 @@ class _Resolver {
       });
       if (resolveTarget) {
         const [resolveResource] = this.viewSubresources(resolveTarget.texture, resolveTarget.viewDescriptor, { singleMip: true });
+        info.resolveResource = resolveResource;
         pass.accesses.push({ resource: resolveResource, mode: "write", usage: "resolve target", discards: true });
       }
     }
@@ -525,6 +482,14 @@ class _Resolver {
         return;
       }
       const [resource] = this.viewSubresources(target.texture, target.viewDescriptor, { singleMip: true });
+      const info = attachmentBandwidth({
+        kind: "depthStencil",
+        attachment: ds,
+        texture: target.texture,
+        viewDescriptor: target.viewDescriptor,
+      });
+      info.resource = resource;
+      pass.attachments.push(info);
       const readOnly = !!ds.depthReadOnly && (ds.stencilReadOnly || !_hasStencil(target.texture.format));
       if (readOnly) {
         pass.accesses.push({ resource, mode: "read", usage: "depth-stencil attachment (read-only)" });
@@ -866,7 +831,8 @@ export function buildRenderGraph(passes) {
       // reads depend on the upload, not on whatever pass wrote it before.
       for (const access of pass.accesses) {
         const resource = resourceOf(access.resource);
-        const version = { resource, index: resource.versions.length, producer: null, host: true, readers: [], dropped: false };
+        // `after`: the ordinal of the last pass before the upload.
+        const version = { resource, index: resource.versions.length, producer: null, host: true, readers: [], dropped: false, after: nodes.length - 1 };
         resource.versions.push(version);
         current.set(resource.key, version);
       }
@@ -888,7 +854,18 @@ export function buildRenderGraph(passes) {
       unresolvedReads: pass.unresolvedReads ?? 0,
       unread: false,
       pathMs: 0,
+      attachments: pass.attachments ?? [],
+      drawList: pass.drawList ?? [],
+      usesBundles: !!pass.usesBundles,
+      loadBytes: 0,
+      storeBytes: 0,
+      copyBytes: pass.copyBytes ?? 0,
     };
+    if (node.attachments.length) {
+      const sum = sumAttachments(node.attachments);
+      node.loadBytes = sum.loadBytes;
+      node.storeBytes = sum.storeBytes;
+    }
     nodes.push(node);
 
     // Accesses are applied in two rounds: every read against the versions the
@@ -1111,7 +1088,14 @@ function _textureDetail(texture) {
 // ---------------------------------------------------------------------------
 
 const SEVERITY_RANK = { high: 3, medium: 2, low: 1, info: 0 };
-const RULE_ORDER = ["read-after-discard", "overwritten-before-read", "msaa-store", "unread-store", "mergeable-passes"];
+const RULE_ORDER = ["read-after-discard", "overwritten-before-read", "msaa-store", "unread-store", "mergeable-passes",
+  "reopened-target", "copy-through-pass"];
+// The rules whose cost is render-target bandwidth: a load or a store that need
+// not happen. On a tile-based GPU each is a real copy of the target between
+// memory and the tile, so they are raised one severity level there.
+export const BANDWIDTH_RULES = new Set(["unread-store", "msaa-store", "mergeable-passes", "reopened-target", "copy-through-pass"]);
+// Vertex counts of a full-target draw: one big triangle, a strip quad, two triangles.
+const FULL_TARGET_VERTEX_COUNTS = new Set([3, 4, 6]);
 
 /** One finding per rule, naming the first case and counting the rest. */
 class _Folded {
@@ -1151,16 +1135,28 @@ function _count(n, one, many) {
  * version of a subresource nothing reads, so these state it rather than
  * approximate it from usage flags.
  *
+ * @param {Object} graph
+ * @param {Object} [options]
+ * @param {boolean} [options.tileBased] - the capture's GPU renders in tiles
+ *   (classifyGpu): the bandwidth rules are raised one severity level
  * @returns {{findings: Object[], byNode: Map<Object, Object[]>}} findings are
- *   { rule, severity, confidence, message, node, count, nodes }
+ *   { rule, severity, confidence, message, node, count, nodes } and, for the
+ *   rules that have them, bytes (what the finding costs or would save) and
+ *   details (one structured entry per case)
  */
-export function analyzeRenderGraph(graph) {
+export function analyzeRenderGraph(graph, options = {}) {
   const findings = [];
+  const tileBased = options.tileBased === true;
   const blind = graph.nodes.some((n) => n.unresolvedReads > 0);
   const blindClause = blind ? ", and some of the frame's bindings could not be resolved to a resource at all" : "";
 
-  const add = (rule, severity, confidence, message, folded) => {
-    findings.push({ rule, severity, confidence, message, node: folded.first, count: folded.count, nodes: folded.nodes });
+  const add = (rule, severity, confidence, message, folded, extra) => {
+    const finding = { rule, severity, confidence, message, node: folded.first, count: folded.count, nodes: folded.nodes, ...extra };
+    if (tileBased && BANDWIDTH_RULES.has(rule)) {
+      finding.severity = raiseSeverity(severity);
+      finding.raisedForTileBasedGpu = finding.severity !== severity;
+    }
+    findings.push(finding);
   };
 
   // unread-store: an attachment stored to memory that no later pass reads.
@@ -1257,28 +1253,143 @@ export function analyzeRenderGraph(graph) {
     }
   }
 
-  // mergeable-passes: adjacent render passes, the second loading exactly what the first stored.
+  // mergeable-passes and reopened-target: a render pass that loads an
+  // attachment an earlier render pass stored. Either the two can be recorded
+  // as one pass (mergeable-passes), or something makes the store and reload
+  // necessary as the frame is written, and the finding says what (reopened-target).
+  {
+    const mergeable = new _Folded();
+    const reopened = new _Folded();
+    const mergeDetails = [];
+    const reopenDetails = [];
+    let mergeBytes = 0;
+    let reopenBytes = 0;
+    const accessCache = new Map();
+    const access = (node) => {
+      let map = accessCache.get(node);
+      if (!map) {
+        map = _accessMap(node);
+        accessCache.set(node, map);
+      }
+      return map;
+    };
+    for (const later of graph.nodes) {
+      if (later.kind !== "render") {
+        continue;
+      }
+      // The attachments it loads, by the render pass that stored what is loaded.
+      const byProducer = new Map();
+      for (const attachment of later.attachments) {
+        if (attachment.loadOp !== "load" && !attachment.readOnly) {
+          continue;
+        }
+        const key = attachment.resource.key;
+        const version = later.reads.find((u) => u.resource.key === key)?.version;
+        const producer = version?.producer;
+        if (!producer || producer.kind !== "render" || producer === later || version.dropped) {
+          continue;
+        }
+        const wrote = producer.attachments.some((t) => t.resource.key === key || t.resolveResource?.key === key);
+        if (!wrote) {
+          continue;
+        }
+        let list = byProducer.get(producer);
+        if (!list) {
+          list = [];
+          byProducer.set(producer, list);
+        }
+        list.push(attachment);
+      }
+      for (const [earlier, loaded] of byProducer) {
+        const plan = _mergePlan(graph, earlier, later, access);
+        const names = loaded.map((t) => t.resource.label).join(", ");
+        if (plan.mergeable) {
+          const moves = plan.moved.map((m) => `move ${m.node.label} ${m.where === "before" ? `before ${earlier.label}` : `after ${later.label}`}`);
+          const tail = [`saves ${formatByteSize(plan.bytes)}`, ...moves].join("; ");
+          mergeable.add(later, `${later.label} into ${earlier.label} (${names}; ${tail})`);
+          mergeBytes += plan.bytes;
+          mergeDetails.push({
+            earlier,
+            later,
+            attachments: loaded.map((t) => t.resource.label),
+            bytesSaved: plan.bytes,
+            moved: plan.moved,
+            notes: plan.notes,
+          });
+        } else {
+          const bytes = loaded.reduce((sum, t) => sum + t.loadBytes, 0);
+          reopened.add(later, `${later.label} reloads ${names} (${formatByteSize(bytes)}) stored by ${earlier.label}: ${plan.text}`);
+          reopenBytes += bytes;
+          reopenDetails.push({
+            earlier,
+            later,
+            attachments: loaded.map((t) => t.resource.label),
+            reloadBytes: bytes,
+            reason: plan.code,
+            reasonText: plan.text,
+            blockedBy: plan.blockedBy ?? null,
+          });
+        }
+      }
+    }
+    if (mergeable.count) {
+      const anyMoved = mergeDetails.some((d) => d.moved.length > 0);
+      const notes = [...new Set(mergeDetails.flatMap((d) => d.notes))];
+      add("mergeable-passes", "medium", "medium",
+        `${_count(mergeable.count, "render pass", "render passes")} ${mergeable.count === 1 ? "loads" : "load"} what an earlier pass stored and could be recorded into that pass: ${mergeable.subjectText}. ` +
+        `Recorded as one pass, the attachments stay in tile memory and a store and a load both go away (${formatByteSize(mergeBytes)} in all)` +
+        `${anyMoved ? "; the passes named to move sit between the two and use none of what the first renders, so they can run earlier or later" : ""}.` +
+        `${notes.length ? ` ${notes.join(" ")}` : ""}`, mergeable, { bytes: mergeBytes, details: mergeDetails });
+    }
+    if (reopened.count) {
+      add("reopened-target", "low", "medium",
+        `${_count(reopened.count, "render pass", "render passes")} ${reopened.count === 1 ? "reloads" : "reload"} an attachment an earlier pass stored, and the two can't simply be merged: ${reopened.subjectText}. ` +
+        `Each is a store and a reload of the target (${formatByteSize(reopenBytes)} reloaded in all), which on a tiled GPU is a round trip through memory. ` +
+        `The reason given is what would have to change: read the value another way (a copy made once, depth reconstructed from another target), reorder the pass that samples in between, or give the passes the same attachments.`,
+        reopened, { bytes: reopenBytes, details: reopenDetails });
+    }
+  }
+
+  // copy-through-pass: a pass that is one full-target draw sampling a texture
+  // of the same size and format as the new target it clears and writes.
   {
     const folded = new _Folded();
-    const nodes = graph.nodes;
-    for (let i = 1; i < nodes.length; i++) {
-      const before = nodes[i - 1];
-      const after = nodes[i];
-      if (before.kind !== "render" || after.kind !== "render") {
+    const details = [];
+    let bytes = 0;
+    for (const node of graph.nodes) {
+      if (node.kind !== "render" || node.draws !== 1 || node.usesBundles || node.drawList.length !== 1) {
         continue;
       }
-      const carried = after.writes.filter((w) =>
-        usageClass(w.usage) === "attachment" && !w.discards &&
-        w.version.index > 1 && w.resource.versions[w.version.index - 1]?.producer === before);
-      if (!carried.length || !_sameTargets(before, after)) {
+      const draw = node.drawList[0];
+      if (!FULL_TARGET_VERTEX_COUNTS.has(draw.count) || draw.instances !== 1) {
         continue;
       }
-      folded.add(after, carried.map((w) => w.resource.label).join(", "));
+      const colors = node.attachments.filter((t) => t.kind === "color");
+      if (!colors.length || !colors.every((t) => t.loadOp === "clear")) {
+        continue;
+      }
+      if (node.attachments.some((t) => t.kind === "depthStencil") && draw.usesDepth) {
+        continue;
+      }
+      const target = colors[0];
+      const source = node.reads.find((u) =>
+        u.resource.type === "texture" && usageClass(u.usage) === "sampled" &&
+        u.resource.key !== target.resource.key && u.version.producer &&
+        u.resource.width === target.width && u.resource.height === target.height &&
+        (u.resource.object?.format ?? "") === target.format &&
+        (u.resource.object?.sampleCount ?? 1) === 1);
+      if (!source) {
+        continue;
+      }
+      folded.add(node, `${node.label} (samples ${source.resource.label}, stores ${formatByteSize(node.storeBytes)})`);
+      bytes += node.storeBytes;
+      details.push({ node, source: source.resource.label, target: target.resource.label, storeBytes: node.storeBytes });
     }
     if (folded.count) {
-      add("mergeable-passes", "medium", "medium",
-        `${_count(folded.count, "render pass", "render passes")} load exactly what the pass immediately before stored, to the same attachments: ${folded.subjectText}. ` +
-        `Recorded as one pass (more draws in the first), the attachments stay in tile memory and a store and a load both go away.`, folded);
+      add("copy-through-pass", "low", "low",
+        `${_count(folded.count, "render pass", "render passes")} ${folded.count === 1 ? "is" : "are"} a single ${folded.count === 1 ? "draw" : "draw each"} of 3, 4 or 6 vertices that samples a texture of the same size and format as the new target it clears and writes: ${folded.subjectText}. ` +
+        `Such a pass stores a whole new target (${formatByteSize(bytes)} in all) to change one image into another. A blended draw into the source, or the same draw as the last draw of the pass that renders the source (or the first of the pass that consumes the result), does it without the extra store and load. ` +
+        `The draw is taken to cover the target from its vertex count; check that it does.`, folded, { bytes, details });
     }
   }
 
@@ -1298,13 +1409,202 @@ export function analyzeRenderGraph(graph) {
   return { findings, byNode };
 }
 
-function _targetKey(node) {
-  return node.writes.filter((w) => usageClass(w.usage) === "attachment").map((w) => w.resource.key).sort().join("|");
+/**
+ * What a node touches, by subresource key: whether it reads it, writes it,
+ * and whether any of that is other than as a render pass attachment (sampled,
+ * a storage binding, a copy), which is what forbids it from being an
+ * attachment of the same pass.
+ */
+function _accessMap(node) {
+  const map = new Map();
+  const note = (use, write) => {
+    let entry = map.get(use.resource.key);
+    if (!entry) {
+      entry = { resource: use.resource, read: false, write: false, sampled: false };
+      map.set(use.resource.key, entry);
+    }
+    if (write) {
+      entry.write = true;
+    } else {
+      entry.read = true;
+    }
+    if (use.usage.split(", ").some((u) => usageClass(u) !== "attachment")) {
+      entry.sampled = true;
+    }
+  };
+  for (const use of node.reads) {
+    note(use, false);
+  }
+  for (const use of node.writes) {
+    note(use, true);
+  }
+  return map;
 }
 
-function _sameTargets(a, b) {
-  const key = _targetKey(a);
-  return key.length > 0 && key === _targetKey(b);
+/**
+ * The first resource two nodes can't be reordered across: one writes it and
+ * the other reads or writes it. null when they are independent.
+ */
+function _conflict(accessA, accessB) {
+  for (const [key, a] of accessA) {
+    const b = accessB.get(key);
+    if (b && (a.write || b.write)) {
+      return { resource: a.resource, a, b };
+    }
+  }
+  return null;
+}
+
+function _verb(entry) {
+  return entry.sampled ? "samples" : (entry.write ? "writes" : "reads");
+}
+
+/**
+ * Whether two render passes — the later loading attachments the earlier
+ * stored — can be recorded as one, and if not, why.
+ *
+ * They can when:
+ *   - neither samples an attachment the merged pass would write (a pass can't
+ *     read what it is rendering to),
+ *   - every node between them can be moved out of the way: before the first
+ *     if it uses nothing the first writes (and writes nothing the first
+ *     uses), else after the second on the same terms,
+ *   - one pass's attachments are a subset of the other's, at one size and
+ *     sample count, and the later pass loads the shared ones rather than
+ *     clearing them.
+ *
+ * @returns {Object} { mergeable: true, bytes, moved: [{node, where}], notes }
+ *   or { mergeable: false, code, text, blockedBy? } with code one of
+ *   "samples-earlier-attachment", "intervening-pass", "different-attachments",
+ *   "clears-shared-attachment", "shared-resource"
+ */
+function _mergePlan(graph, earlier, later, access) {
+  const A = new Map(earlier.attachments.map((t) => [t.resource.key, t]));
+  const B = new Map(later.attachments.map((t) => [t.resource.key, t]));
+  const accessA = access(earlier);
+  const accessB = access(later);
+  // An attachment stays read-only in the merged pass only if every pass that
+  // has it has it read-only; a read-only depth buffer may also be sampled.
+  const readOnlyIn = (map, key) => !map.has(key) || map.get(key).readOnly === true;
+  const writable = (key) => !(readOnlyIn(A, key) && readOnlyIn(B, key));
+  const fail = (code, text, blockedBy) => ({ mergeable: false, code, text, blockedBy });
+
+  // The later pass samples what the earlier renders to (or resolves into).
+  for (const [key, t] of A) {
+    if (accessB.get(key)?.sampled && writable(key)) {
+      return fail("samples-earlier-attachment", `it samples ${t.resource.label}, which ${earlier.label} renders to, and a pass can't sample its own attachment`);
+    }
+    const resolveKey = t.resolveResource?.key;
+    if (resolveKey && accessB.get(resolveKey)?.sampled) {
+      return fail("samples-earlier-attachment", `it samples ${t.resolveResource.label}, which ${earlier.label} resolves into at its end`);
+    }
+  }
+  for (const [key, t] of B) {
+    if (accessA.get(key)?.sampled && writable(key)) {
+      return fail("samples-earlier-attachment", `${earlier.label} samples ${t.resource.label}, which ${later.label} renders to`);
+    }
+  }
+
+  // Every node in between has to move out: before the earlier pass, or after the later.
+  const moved = [];
+  const movedAfter = [];
+  for (let k = earlier.ordinal + 1; k < later.ordinal; k++) {
+    const node = graph.nodes[k];
+    const accessK = access(node);
+    const withEarlier = _conflict(accessK, accessA);
+    // Going before the earlier pass also means passing every node already sent after.
+    const withAfter = movedAfter.map((n) => _conflict(accessK, access(n))).find(Boolean) ?? null;
+    if (!withEarlier && !withAfter) {
+      moved.push({ node, where: "before" });
+      continue;
+    }
+    const withLater = _conflict(accessK, accessB);
+    if (!withLater) {
+      moved.push({ node, where: "after" });
+      movedAfter.push(node);
+      continue;
+    }
+    const isAttachment = (c) => !!c && (A.has(c.resource.key) || B.has(c.resource.key) ||
+      [...A.values(), ...B.values()].some((t) => t.resolveResource?.key === c.resource.key));
+    const onAttachment = [withEarlier, withLater].find(isAttachment);
+    if (onAttachment) {
+      return fail("intervening-pass", `${node.label} ${_verb(onAttachment.a)} ${onAttachment.resource.label} in between`, node);
+    }
+    const first = withEarlier ?? withAfter;
+    return fail("intervening-pass",
+      `${node.label} runs in between and can't move: it uses ${first.resource.label}, which ${withEarlier ? earlier.label : "a pass before it"} ${_verb(first.b)}, and ${later.label} uses its ${withLater.resource.label}`, node);
+  }
+
+  // The attachment sets.
+  const ta = earlier.attachments[0];
+  const tb = later.attachments[0];
+  if (ta.width !== tb.width || ta.height !== tb.height || ta.sampleCount !== tb.sampleCount) {
+    const size = (t) => `${t.width}x${t.height}${t.sampleCount > 1 ? ` ${t.sampleCount}x` : ""}`;
+    return fail("different-attachments", `the passes render at different sizes or sample counts (${size(ta)} and ${size(tb)})`);
+  }
+  const onlyA = [...A.keys()].filter((key) => !B.has(key));
+  const onlyB = [...B.keys()].filter((key) => !A.has(key));
+  const shared = [...B.keys()].filter((key) => A.has(key));
+  if (!shared.length || (onlyA.length && onlyB.length)) {
+    const resolved = onlyB.map((key) => B.get(key)).find((t) =>
+      earlier.attachments.some((x) => x.resolveResource?.key === t.resource.key));
+    if (resolved) {
+      return fail("different-attachments",
+        `${resolved.resource.label} is what ${earlier.label} resolves its multisampled attachment into; to merge, ${later.label} would have to draw into the multisampled attachment before the resolve`);
+    }
+    const list = (keys, map) => keys.map((key) => map.get(key).resource.label).join(", ");
+    return fail("different-attachments",
+      `their attachment sets differ (only ${earlier.label} has ${list(onlyA, A) || "nothing"}; only ${later.label} has ${list(onlyB, B) || "nothing"})`);
+  }
+  for (const key of shared) {
+    const t = B.get(key);
+    if (t.loadOp !== "load" && !t.readOnly) {
+      return fail("clears-shared-attachment", `${later.label} clears ${t.resource.label} instead of loading it`);
+    }
+    const version = later.reads.find((u) => u.resource.key === key)?.version;
+    const sameAsEarlier = earlier.reads.find((u) => u.resource.key === key)?.version === version;
+    if (version && version.producer !== earlier && !(sameAsEarlier && !accessA.get(key)?.write)) {
+      return fail("intervening-pass", `${version.producer?.label ?? "a queue write"} writes ${t.resource.label} in between`, version.producer ?? undefined);
+    }
+  }
+
+  // Anything else one writes that the other uses can't share a pass either
+  // (a render pass is one usage scope).
+  for (const [key, b] of accessB) {
+    if (A.has(key) || B.has(key)) {
+      continue;
+    }
+    const a = accessA.get(key);
+    if (a && (a.write || b.write)) {
+      return fail("shared-resource", `${a.write ? earlier.label : later.label} writes ${b.resource.label}, which the other pass uses, and one pass can't do both`);
+    }
+  }
+
+  let bytes = 0;
+  for (const key of shared) {
+    const a = A.get(key);
+    const b = B.get(key);
+    // The resolve still happens once, at the end of the merged pass.
+    bytes += (a.storeBytes - a.resolveBytes) + b.loadBytes;
+  }
+  const notes = [];
+  if (onlyA.length || onlyB.length) {
+    const smaller = onlyA.length ? later : earlier;
+    notes.push(`A pipeline has to match its pass's attachments, so the pipelines ${smaller.label} draws with need the other pass's extra attachments declared (color targets with writeMask 0, a depth-stencil state that neither tests nor writes).`);
+  }
+  if (shared.some((key) => A.get(key).kind === "depthStencil" && !!A.get(key).readOnly !== !!B.get(key).readOnly)) {
+    notes.push("The depth-stencil attachment is read-only in only one of the two; merged, it is writable and that pass's pipelines keep depthWriteEnabled false.");
+  }
+  const uploads = [];
+  for (const use of later.reads) {
+    if (use.version.host && use.version.after >= earlier.ordinal && accessA.has(use.resource.key) && !uploads.includes(use.resource.label)) {
+      uploads.push(use.resource.label);
+    }
+  }
+  if (uploads.length) {
+    notes.push(`Both passes read ${uploads.slice(0, 3).join(", ")}${uploads.length > 3 ? ` and ${uploads.length - 3} more` : ""}, rewritten by a queue write between them; merged, each pass's data needs its own buffer or offset.`);
+  }
+  return { mergeable: true, bytes, moved, notes };
 }
 
 /**

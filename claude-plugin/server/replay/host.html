@@ -78,7 +78,7 @@ async function getSession(captureId, token) {
 
 const OPS = {
   overdraw: (session, device, args) => analysis.getOverdrawGpu(session, device, args),
-  bottlenecks: (session, device) => analysis.getBottlenecks(session, device),
+  bottlenecks: (session, device, args) => analysis.getBottlenecks(session, device, args),
   flameGraphTimed: (session, device, args) => analysis.getShaderFlameGraphTimed(session, device, args),
   shaderCost: (session, device, args) => analysis.measureShaderCost(session, device, args),
 };

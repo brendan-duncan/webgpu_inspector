@@ -1,5 +1,7 @@
 import { analyzeRenderGraph, buildFrameRenderGraph, executionOrder } from "./render_graph.js";
 import { workgroupSizeFor } from "./shader_invocations.js";
+import { raiseSeverity } from "./capture_model.js";
+import { analyzePassHsr, hsrFindings } from "./hsr_report.js";
 
 /**
  * Frame-level issues in a capture: rules over the captured commands, the
@@ -21,9 +23,19 @@ import { workgroupSizeFor } from "./shader_invocations.js";
  *                              setStencilReference with the current values
  *   tiny-draws                 many non-instanced draws of a handful of vertices
  *   small-dispatch             a dispatch with fewer invocations than one GPU wave
+ *   opaque-after-alpha-test    an opaque draw after alpha-tested draws in one pass
+ *   discard-in-opaque-pass     most draws of a depth-writing pass can discard
+ *   bound-never-written        a color attachment every draw masks out (writeMask 0)
  *
  * plus the dependency rules of the render graph (render_graph.js), which
- * answer exactly questions like "does anything read this attachment?".
+ * answer exactly questions like "does anything read this attachment?":
+ * unread-store, msaa-store, overwritten-before-read, read-after-discard,
+ * mergeable-passes, reopened-target and copy-through-pass. The three rules
+ * above are hsr_report.js's (hidden-surface removal).
+ *
+ * On a tile-based GPU (options.tileBased, from classifyGpu) the rules whose
+ * cost is a load or store of a render target, and the hidden-surface-removal
+ * rules, are raised one severity level.
  *
  * Every finding names the commands it is about, so the UI can jump to them
  * and mark them in the command list. The module is free of DOM dependencies
@@ -87,8 +99,10 @@ function sameArgs(a, b) {
  *   (the same resolver buildFrameRenderGraph takes)
  * @param {Object} [options]
  * @param {Object} [options.graph] - a render graph already built for these commands
+ * @param {boolean} [options.tileBased] - the capture was taken on a tile-based GPU
  * @returns {{findings: Object[], byCommand: Map<Object, Object[]>}} findings are
- *   { rule, severity, confidence, message, command, commands, count }, most severe first.
+ *   { rule, severity, confidence, message, command, commands, count }, most severe
+ *   first; the render graph's carry its bytes and details too.
  */
 export function analyzeFrameIssues(commands, resolver, options = {}) {
   const findings = [];
@@ -343,6 +357,62 @@ export function analyzeFrameIssues(commands, resolver, options = {}) {
     }
   }
 
+  // ---------------------------------------------- hidden-surface removal
+  {
+    const byRule = new Map();
+    let pass = null;
+    const finish = () => {
+      if (!pass) {
+        return;
+      }
+      const descriptor = pass.command.args?.[0] ?? {};
+      let hsr = null;
+      try {
+        hsr = analyzePassHsr(descriptor, pass.commands, resolver);
+      } catch (e) {
+        hsr = null;
+      }
+      const label = descriptor.label ? `"${descriptor.label}"` : "A render pass";
+      for (const f of hsrFindings(hsr, label)) {
+        let entry = byRule.get(f.rule);
+        if (!entry) {
+          entry = { folded: new Folded(), severity: f.severity, messages: [] };
+          byRule.set(f.rule, entry);
+        }
+        entry.folded.count++;
+        for (const command of [pass.command, ...f.commands]) {
+          if (entry.folded.commands.length < MAX_FINDING_COMMANDS && !entry.folded.commands.includes(command)) {
+            entry.folded.commands.push(command);
+          }
+        }
+        if (entry.messages.length < 3) {
+          entry.messages.push(f.message);
+        }
+      }
+      pass = null;
+    };
+    for (const { command } of executionOrder(commands)) {
+      if (command.method === "beginRenderPass") {
+        finish();
+        pass = { command, commands: [] };
+      } else if (command.method === "beginComputePass") {
+        finish();
+      } else if (pass) {
+        if (command.method === "end") {
+          finish();
+        } else {
+          pass.commands.push(command);
+        }
+      }
+    }
+    finish();
+    for (const [rule, entry] of byRule) {
+      const rest = entry.folded.count - entry.messages.length;
+      add(rule, options.tileBased === true ? raiseSeverity(entry.severity) : entry.severity, rule === "bound-never-written" ? "high" : "medium",
+        `${entry.messages.join(" ")}${rest > 0 ? ` And ${plural(rest, "more pass", "more passes")}.` : ""}`, entry.folded);
+    }
+  }
+
   // --------------------------------------------------- render graph rules
   let graph = options.graph ?? null;
   try {
@@ -377,9 +447,9 @@ export function analyzeFrameIssues(commands, resolver, options = {}) {
         `That reads the previous frame's contents into tile memory. If the pass covers the whole target and doesn't need them, loadOp: "clear" skips the read. A target that accumulates across frames needs the load.`, colorLoads);
     }
 
-    for (const f of analyzeRenderGraph(graph).findings) {
+    for (const f of analyzeRenderGraph(graph, { tileBased: options.tileBased }).findings) {
       const commandsOfNodes = f.nodes.map((n) => n.command).filter(Boolean);
-      findings.push({
+      const finding = {
         rule: f.rule,
         severity: f.severity,
         confidence: f.confidence,
@@ -387,7 +457,14 @@ export function analyzeFrameIssues(commands, resolver, options = {}) {
         command: f.node?.command ?? commandsOfNodes[0] ?? null,
         commands: commandsOfNodes,
         count: f.count,
-      });
+      };
+      if (f.bytes !== undefined) {
+        finding.bytes = f.bytes;
+      }
+      if (f.details) {
+        finding.details = f.details;
+      }
+      findings.push(finding);
     }
   }
 

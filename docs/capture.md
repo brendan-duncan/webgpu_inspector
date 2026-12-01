@@ -22,6 +22,8 @@
 * [Render Graph](#render-graph)
 * [Frame Issues](#frame-issues)
 * [GPU Bottlenecks](#gpu-bottlenecks)
+* [Tile-Based GPUs](#tile-based-gpus)
+    * [Diagnosing a Tile-Based GPU](tile_gpu.md)
 * [Shader Debugger](#shader-debugger)
 
 ## Introduction
@@ -133,6 +135,8 @@ Imported textures with serialized image data are uploaded back onto the inspecto
 Each imported capture lives in its own ID namespace, so loading multiple captures (or loading a capture while a live capture is also open) won't cause object ID collisions between them.
 
 ### Capturing Outside DevTools
+
+A capture file also records where each captured frame starts in its command list (`frames`, one `{ frame, commandStart, commandCount }` entry per frame), so a capture of several frames can be analyzed one frame at a time. Files saved before this was recorded load as a single frame. Each canvas context's record carries the canvas's drawing-buffer size and, for a canvas in a document, its CSS size (`cssWidth`, `cssHeight`) and the page's `devicePixelRatio`; it is refreshed during a capture if the canvas was resized after `configure()`.
 
 The same capture format can also be produced *without* the DevTools panel by loading `webgpu_inspector.js` directly via a `<script>` tag and using the page-side capture API (`initialize()` / `beginFrameCapture()` / `endFrameCapture()` / `saveCaptureData()`). Files produced that way are loadable here through **Load Capture** the same as panel-produced files. See the **[Local Capture API](manual_injection.md#local-capture-api)** for the script-side workflow.
 
@@ -350,15 +354,21 @@ The main view is a resource lifetime chart. Passes run along the top, and when t
 
 Select a pass to see which passes feed it and which passes it feeds, along with what it reads and writes. Select a resource to see each version written during the frame and who read it. **Critical path** selects the longest chain of dependent passes by GPU time.
 
+The **Bandwidth** line under the summary is a model of how many bytes the frame's render passes move between render-target memory and the GPU. A pass loads each attachment whose `loadOp` is `"load"` (and a read-only depth-stencil attachment) and stores each whose `storeOp` is `"store"`, plus a write for each resolve target. Each is counted as pixels x bytes per pixel of the format x samples. Texture copies are counted too. The line gives the totals in bytes and in *full-screen equivalents*: one is one load or one store of a target the size and format of the canvas, or of the frame's largest render target when the capture has no canvas. It also counts the frame's full-screen passes, those whose target has at least 90% of that reference's pixels. The numbers are computed from the capture, not measured, so they are the same wherever the capture is analyzed. Hover a pass in the chart to see its size, what it loads and stores, and each attachment's load and store op.
+
 Suggestions above the chart come from the graph:
 
 * **read-after-discard**: a pass reads an attachment whose producer ended with `storeOp: "discard"`, so it reads zeros.
 * **overwritten-before-read**: a result is completely replaced before anything reads it.
 * **msaa-store**: a multisampled attachment is both resolved and stored, and nothing reads the stored samples.
 * **unread-store**: an attachment is stored, but no later pass in the capture reads it.
-* **mergeable-passes**: a render pass loads exactly what the previous pass stored, to the same attachments.
+* **mergeable-passes**: a render pass loads what an earlier render pass stored, and the two could be recorded as one. One pass's attachments may be a subset of the other's, as long as they have the same size and sample count. Passes in between are allowed when they can be moved: before the first pass if they use nothing it writes, otherwise after the second on the same terms. The suggestion names the passes that would have to move and the bytes of load and store the merge saves. When the attachment lists differ, the pipelines of the pass with fewer attachments have to declare the others (with `writeMask: 0`).
+* **reopened-target**: a render pass reloads an attachment an earlier pass stored, and the two can't simply be merged. The suggestion gives the bytes reloaded and the reason: a pass in between samples or writes the attachment, the later pass samples something the earlier pass renders to, or their attachment lists differ. A pair is reported by this rule or by mergeable-passes, never both.
+* **copy-through-pass**: a render pass that is a single draw of 3, 4 or 6 vertices, without a depth test, sampling a texture of the same size and format as the new target it clears and writes. A blended draw into the source, or the same draw at the end of the pass that renders the source, avoids storing a whole new target. The draw is assumed to cover the target from its vertex count.
 
 The graph only sees the captured frame. A result that the next frame reads, such as a history buffer, can look unread here.
+
+When the capture was taken on a [tile-based GPU](#tile-based-gpus), unread-store, msaa-store, mergeable-passes, reopened-target and copy-through-pass are shown one severity level higher.
 
 ## Frame Issues
 ###### [Back to top](#capture)
@@ -379,8 +389,13 @@ When a capture is loaded, the inspector checks the frame's commands for performa
 | redundant-pipeline-bind, redundant-bind-group, redundant-buffer-bind, redundant-state | Setting state that is already in effect |
 | tiny-draws | Many non-instanced draws of 12 vertices or fewer |
 | small-dispatch | Dispatches with fewer than 64 invocations in total |
+| opaque-after-alpha-test | In a depth-writing pass, an opaque draw that follows draws whose fragment shader can `discard` or write `frag_depth` |
+| discard-in-opaque-pass | More than half the draws of a depth-writing pass use a fragment shader that can `discard` or write `frag_depth`, or a pipeline with alpha-to-coverage |
+| bound-never-written | A color attachment that every draw in the pass masks out (`writeMask: 0`), yet is loaded or cleared, and stored |
 
 The report also includes the [Render Graph](#render-graph) suggestions.
+
+The last three rules are about hidden-surface removal; [GPU Bottlenecks](#gpu-bottlenecks) describes them. On a [tile-based GPU](#tile-based-gpus) they, and the render graph's bandwidth suggestions, are shown one severity level higher.
 
 ## GPU Bottlenecks
 ###### [Back to top](#capture)
@@ -394,7 +409,7 @@ Choose **GPU Bottlenecks** from the [Reports](#reports) menu to see what each pa
 * **Overdraw**: rasterized pixels divided by the target's pixels.
 * **Px / prim**: rasterized pixels per primitive.
 * **Rejected**: the fraction of rasterized pixels the depth and stencil tests throw away.
-* **Targets**: the pass's size and sample count. Hover it to see the attachment formats.
+* **Targets**: the pass's size and sample count. Hover it to see the attachment formats. A multisampled pass is described by the texture it renders into, not its resolve target.
 * **Verdict**: the pass's most important finding.
 
 The fragment counts are measured when the report opens, by replaying each render pass with a shader that counts fragments: once with no depth test, and once with the draws' own depth and stencil state. Depth-stencil textures carry over from pass to pass during the replay, and start at the far plane. The counts are per pixel, so MSAA passes count one sample per pixel. The replay doesn't run the page's fragment shaders, so fragments that `discard` are counted as surviving.
@@ -406,8 +421,29 @@ The fragment counts are measured when the report opens, by replaying each render
 * **Shaded, then rejected**: most fragments fail the depth test, and the pass's fragment shaders `discard` or write `frag_depth`. That turns off early depth testing, so the rejected fragments are shaded first.
 * **Heavy render targets**: wide formats or MSAA make each pixel's writes and blending expensive.
 * **Heavy compute**: a compute pass takes a large share of the frame.
+* **Opaque after alpha-tested** (opaque-after-alpha-test): an opaque draw comes after draws that can discard, in a pass that writes depth. Draw opaque geometry first, then alpha-tested, then blended.
+* **Most draws can discard** (discard-in-opaque-pass): more than half the draws of a depth-writing pass use a fragment shader that can `discard` or write `frag_depth`, or a pipeline with alpha-to-coverage. The finding gives the share of draws and, once the fragment counts are in, the share of the pass's rasterized fragments those draws produce. Such draws can't be skipped where they end up hidden, so every one of their fragments is shaded. Use a shader variant without `discard` for opaque materials.
+* **Attachment never written** (bound-never-written): a color attachment that every draw in the pass masks out with `writeMask: 0`. It is still loaded or cleared, and stored.
+
+Whether a shader can discard or write depth is read from its syntax tree, following calls from the fragment entry point. A `discard` in a function the entry point never calls, or in a comment, doesn't count. A shader that fails to parse is searched as text instead.
+
+Per-pass timestamps are not always fit to rank passes by. On a tile-based GPU the work of consecutive passes interleaves, so their time spans overlap and their durations add up to more than the frame took. Browsers also quantize timestamp queries, which turns short passes into zeros. The report checks for both: overlapping spans, durations that sum to more than 1.5 times the span they cover or the frame interval, durations that are all multiples of one step of 50 µs or more, or more than 30% of them exactly zero. When it finds one, a note says so, **Share** is left empty, and the findings are ordered by each pass's share of the frame's modeled workload instead of its GPU time.
 
 Click a pass name to select its begin command in the command list.
+
+## Tile-Based GPUs
+###### [Back to top](#capture)
+
+Apple silicon and most phone and tablet GPUs (Arm Mali, Qualcomm Adreno, Imagination PowerVR) render in tiles. Each render pass loads its attachments into tile memory and stores them back, so pass boundaries on full-screen targets are expensive there, and their per-pass timestamps overlap. The inspector reads the capture's adapter to tell whether it was taken on one, and raises the severity of the findings that cost bandwidth or defeat hidden-surface removal when it was.
+
+For such a GPU, read the reports in this order:
+
+1. The [Render Graph](#render-graph)'s **Bandwidth** line: the frame's total loads and stores, in full-screen equivalents, and its count of full-screen passes.
+2. Its mergeable-passes, reopened-target and copy-through-pass suggestions, then unread-store and msaa-store.
+3. The hidden-surface-removal findings in [GPU Bottlenecks](#gpu-bottlenecks): discard-in-opaque-pass and opaque-after-alpha-test.
+4. A measurement on the device. Do not rely on per-pass GPU times from **Profile Passes** on these GPUs.
+
+**[Diagnosing a Tile-Based GPU](tile_gpu.md)** is a step-by-step guide with a worked example. It also covers the tools of the Claude Code plugin that have no panel equivalent: analyzing one frame of a multi-frame capture, each pass's resolution against the canvas, GPU latency measured without timestamp queries, and `ablate_passes`, which measures what a pass costs on the device by turning part of it off on the live page.
 
 ## Shader Debugger
 ###### [Back to top](#capture)

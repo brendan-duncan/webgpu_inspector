@@ -1,6 +1,8 @@
 import { CaptureReplay, applyUploads, encodeDraw, getVariantPipeline, halfToFloat, prepareReplayDraw, walkPassCommands } from "./capture_replay.js";
 import { resolveDrawArgs } from "./draw_overlay.js";
 import { collectReplaySteps } from "./frame_replay.js";
+import { analyzeTimingReliability, formatBytes, raiseSeverity, rasterAttachment } from "./capture_model.js";
+import { analyzePassHsr, fragmentFeatures, hsrFindings } from "./hsr_report.js";
 
 /**
  * GPU Bottlenecks: what each render pass spends its GPU time on.
@@ -28,31 +30,6 @@ const DRAW_METHODS = new Set(["draw", "drawIndexed", "drawIndirect", "drawIndexe
 
 const STUB_SHADER = "@fragment fn main() -> @location(0) vec4f { return vec4f(1.0); }";
 
-function formatBytesPerPixel(format) {
-    if (!format) {
-        return 0;
-    }
-    if (/32float|32uint|32sint/.test(format)) {
-        return (/^rgba/.test(format) ? 16 : /^rg/.test(format) ? 8 : 4);
-    }
-    if (/16float|16uint|16sint|16unorm|16snorm/.test(format)) {
-        return (/^rgba/.test(format) ? 8 : /^rg/.test(format) ? 4 : 2);
-    }
-    if (/depth32float-stencil8/.test(format)) {
-        return 5;
-    }
-    if (/depth24plus-stencil8|depth32float|depth24plus|rgb10a2|rg11b10|rgb9e5/.test(format)) {
-        return 4;
-    }
-    if (/^rgba8|^bgra8/.test(format)) {
-        return 4;
-    }
-    if (/^rg8/.test(format) || format === "depth16unorm") {
-        return 2;
-    }
-    return 1;
-}
-
 function primitivesFor(topology, count) {
     switch (topology) {
         case "triangle-strip":
@@ -69,26 +46,28 @@ function primitivesFor(topology, count) {
 }
 
 // Whether a fragment entry point can defeat early depth testing: discard, or
-// writing @builtin(frag_depth).
+// writing @builtin(frag_depth). Read from the shader's syntax tree, following
+// calls from the entry point (hsr_report.js); a shader that doesn't parse
+// falls back to a text search there.
 function lateDepthFeatures(module, entryPoint) {
-    const code = module?.code ?? module?.descriptor?.code ?? "";
-    const features = [];
-    if (/\bdiscard\b/.test(code)) {
-        features.push("discard");
+    const features = fragmentFeatures(module, entryPoint);
+    const out = [];
+    if (features.discard) {
+        out.push("discard");
     }
-    if (/frag_depth/.test(code)) {
-        features.push("frag_depth");
+    if (features.fragDepth) {
+        out.push("frag_depth");
     }
-    return features;
+    return out;
 }
 
 /**
  * Per-pass statistics that come straight from the capture (no GPU).
  * @param {Object[]} commands
- * @param {Object} resolver - { getObject, getTextureFromAttachment }
+ * @param {Object} resolver - { getObject, getTextureFromAttachment, getBundleCommands? }
  * @returns {Object[]} one entry per render or compute pass, in execution order
  */
-export function collectPassStats(commands, { getObject, getTextureFromAttachment }) {
+export function collectPassStats(commands, { getObject, getTextureFromAttachment, getBundleCommands }) {
     const passes = [];
     for (const step of collectReplaySteps(commands)) {
         if (step.kind === "transfer") {
@@ -101,6 +80,8 @@ export function collectPassStats(commands, { getObject, getTextureFromAttachment
             kind: step.kind,
             label: desc.label || `${step.kind === "render" ? "Render" : "Compute"} Pass ${begin._passIndex ?? passes.length}`,
             durationMs: typeof begin.duration === "number" ? begin.duration : null,
+            startMs: typeof begin.startTime === "number" ? begin.startTime : null,
+            endMs: typeof begin.endTime === "number" ? begin.endTime : null,
             commands: step.commands,
             draws: 0,
             dispatches: 0,
@@ -119,16 +100,20 @@ export function collectPassStats(commands, { getObject, getTextureFromAttachment
                 if (!attachment) {
                     continue;
                 }
-                const texture = getTextureFromAttachment(attachment);
+                // The texture the pass rasterizes into: the attachment's view, not
+                // its resolve target, which has one sample and would hide that the
+                // pass is multisampled.
+                const texture = getTextureFromAttachment(rasterAttachment(attachment));
                 if (!texture) {
                     continue;
                 }
                 pass.width = Math.max(pass.width, texture.width ?? 0);
                 pass.height = Math.max(pass.height, texture.height ?? 0);
-                pass.sampleCount = Math.max(pass.sampleCount, texture.sampleCount ?? 1);
-                pass.bytesPerPixel += formatBytesPerPixel(texture.format);
+                pass.sampleCount = Math.max(pass.sampleCount, texture.sampleCount ?? texture.descriptor?.sampleCount ?? 1);
+                pass.bytesPerPixel += formatBytes(texture.format).total;
                 pass.targets.push(texture.format);
             }
+            pass.hsr = analyzePassHsr(desc, step.commands, { getObject, getBundleCommands });
         }
         let pipelineId;
         for (const command of step.commands) {
@@ -314,9 +299,16 @@ export async function measurePasses(passes, { device, database, getTextureFromAt
                 notes.add(`${pass.label}: ${pass.draws - rasterItems.length} draw(s) could not be replayed and are missing from its counts.`);
             }
 
+            // The draws that can discard or write depth, counted on their own: their
+            // share of the pass's rasterized fragments is what hidden-surface
+            // removal can't skip.
+            const lateItems = pass.hsr?.lateCommands.size
+                ? rasterItems.filter((item) => pass.hsr.lateCommands.has(item.plan.command))
+                : null;
             const counts = [];
-            for (const [items, withDepth] of [[rasterItems, false], [dsFormat ? testedItems : null, true]]) {
+            for (const [items, withDepth] of [[rasterItems, false], [dsFormat ? testedItems : null, true], [lateItems, false]]) {
                 if (!items) {
+                    counts.push(undefined);
                     continue;
                 }
                 const countTexture = device.createTexture({ size: [width, height], format: "r16float", usage: 0x10 | 0x01 });
@@ -343,6 +335,10 @@ export async function measurePasses(passes, { device, database, getTextureFromAt
             pass.rasterized = counts[0];
             // Without a depth-stencil attachment nothing is tested: all survive.
             pass.survived = dsFormat ? counts[1] : counts[0];
+            if (pass.hsr && counts[0] !== undefined) {
+                pass.hsr.rasterized = counts[0];
+                pass.hsr.rasterizedLate = lateItems ? counts[2] : 0;
+            }
         }
     } finally {
         for (const texture of created) {
@@ -361,22 +357,46 @@ const SEVERITY = { high: 3, medium: 2, low: 1, info: 0 };
 /**
  * Derived metrics and findings per pass.
  * @param {Object[]} passes - from collectPassStats (+ measurePasses)
- * @returns {{passes: Object[], issues: Object[]}} passes gain { overdraw,
- *   fragsPerPrimitive, rejected, share, verdict, findings }; issues are every
- *   finding, most important first ({ pass, severity, title, message })
+ * @param {Object} [options]
+ * @param {boolean} [options.tileBased] - the capture's GPU renders in tiles:
+ *   the hidden-surface-removal and render-target findings are raised a level
+ * @param {number} [options.frameIntervalMs] - for the timing reliability check
+ * @returns {{passes: Object[], issues: Object[], timing: Object|null}} passes
+ *   gain { overdraw, fragsPerPrimitive, rejected, share, workload,
+ *   workloadShare, verdict, findings }; issues are every finding, most
+ *   important first ({ pass, severity, title, message, rule? }); timing is
+ *   analyzeTimingReliability's verdict on the pass timestamps (null when the
+ *   capture has none). When it says the timestamps can't be ranked, share is
+ *   left null and nothing is ranked or flagged by GPU ms: workloadShare (the
+ *   pass's share of the frame's modeled fill workload) orders the findings.
  */
-export function analyzePasses(passes) {
+export function analyzePasses(passes, options = {}) {
+    const timing = analyzeTimingReliability(
+        passes.filter((p) => p.durationMs !== null).map((p) => ({ durationMs: p.durationMs, startMs: p.startMs ?? undefined, endMs: p.endMs ?? undefined })),
+        { frameIntervalMs: options.frameIntervalMs });
+    const timingReliable = !timing || timing.reliable;
     const totalMs = passes.reduce((s, p) => s + (p.durationMs ?? 0), 0);
+    // Modeled workload: the fragments a pass shades (measured when replayed,
+    // else one layer of its target) times the bytes each one writes.
+    let totalWorkload = 0;
+    for (const pass of passes) {
+        const pixels = pass.width * pass.height;
+        const fragments = pass.rasterized !== undefined ? pass.rasterized : (pass.draws > 0 ? pixels : 0);
+        pass.workload = pass.kind === "render" ? fragments * Math.max(1, pass.bytesPerPixel) * pass.sampleCount : 0;
+        totalWorkload += pass.workload;
+    }
     const issues = [];
     for (const pass of passes) {
         const findings = [];
-        pass.share = totalMs > 0 && pass.durationMs !== null ? pass.durationMs / totalMs : null;
+        pass.share = timingReliable && totalMs > 0 && pass.durationMs !== null ? pass.durationMs / totalMs : null;
+        pass.workloadShare = totalWorkload > 0 ? pass.workload / totalWorkload : null;
         const pixels = pass.width * pass.height;
         pass.overdraw = pass.rasterized !== undefined && pixels ? pass.rasterized / pixels : null;
         pass.fragsPerPrimitive = pass.rasterized !== undefined && pass.primitives ? pass.rasterized / pass.primitives : null;
         pass.rejected = pass.rasterized && pass.survived !== undefined ? Math.max(0, 1 - pass.survived / pass.rasterized) : null;
 
-        const add = (severity, title, message) => findings.push({ pass, severity, title, message });
+        const add = (severity, title, message, rule) => findings.push({ pass, severity, title, message, rule });
+        const tiled = (severity) => (options.tileBased === true ? raiseSeverity(severity) : severity);
 
         if (pass.kind === "compute") {
             if (pass.share !== null && pass.share >= 0.3) {
@@ -402,8 +422,11 @@ export function analyzePasses(passes) {
             }
             const bandwidth = pass.bytesPerPixel * pass.sampleCount;
             if (bandwidth >= 24 || (pass.sampleCount > 1 && pass.bytesPerPixel >= 8)) {
-                add("medium", "Heavy render targets",
+                add(tiled("medium"), "Heavy render targets",
                     `The pass writes ${pass.bytesPerPixel} bytes per pixel${pass.sampleCount > 1 ? ` at ${pass.sampleCount}x MSAA (${bandwidth} bytes per pixel)` : ""} across ${pass.targets.length} target(s) (${pass.targets.join(", ")}). Memory bandwidth, not shading, often limits passes like this; smaller formats (rgba16float to rg11b10ufloat, fewer G-buffer targets) or fewer samples help.`);
+            }
+            for (const f of hsrFindings(pass.hsr, pass.label)) {
+                add(tiled(f.severity), f.title, f.message, f.rule);
             }
         }
         if (pass.share !== null && pass.share >= 0.4 && !findings.length) {
@@ -415,7 +438,9 @@ export function analyzePasses(passes) {
         pass.verdict = findings[0]?.title ?? (pass.kind === "render" && pass.rasterized !== undefined ? "Nothing stands out" : "");
         issues.push(...findings);
     }
-    // Most important first: severity, then the pass's share of GPU time.
-    issues.sort((a, b) => SEVERITY[b.severity] - SEVERITY[a.severity] || (b.pass.share ?? 0) - (a.pass.share ?? 0));
-    return { passes, issues };
+    // Most important first: severity, then the pass's share of GPU time, or of
+    // the modeled workload when the timestamps can't be ranked.
+    const weight = (pass) => (timingReliable ? (pass.share ?? 0) : (pass.workloadShare ?? 0));
+    issues.sort((a, b) => SEVERITY[b.severity] - SEVERITY[a.severity] || weight(b.pass) - weight(a.pass));
+    return { passes, issues, timing };
 }

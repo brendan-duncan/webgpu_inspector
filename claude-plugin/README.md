@@ -165,9 +165,10 @@ needs no page changes.
 | `capture_frames` | Capture N frames from a page, return a summary (`profilePasses: true` measures per-pass GPU time) |
 | `list_captures` | Captures available to analyze |
 | `load_capture_file` | Ingest a saved capture file (`.wgpuc`, or legacy `.json`) |
-| `get_capture_summary` | Counts, stats, shaders, validation errors, issues; `frameBudget` bound verdict when available |
-| `analyze_performance` | Frame-budget/bound verdict, passes ranked by GPU time with fillrate vs fragment-ALU bottleneck, and suggestions |
-| `get_frame_stats` | Sample a live page's fps, dropped frames, CPU submit time, and bound verdict over a window (no capture) |
+| `get_capture_summary` | Counts, stats, shaders, validation errors, issues; `frameBudget` bound verdict when available; the GPU (`gpu.tileBased`), canvas, timestamp reliability and the list of captured frames |
+| `analyze_performance` | Frame-budget/bound verdict, passes ranked by GPU time (by modeled workload when the timestamps can't be ranked) with fillrate vs fragment-ALU bottleneck, and suggestions |
+| `get_frame_stats` | Sample a live page's fps, dropped frames, CPU submit time, GPU latency (no timestamp queries) and bound verdict over a window (no capture) |
+| `ablate_passes` | Measure what render passes cost on the device by scissoring them or dropping their draws on the live page: fragment-bound, geometry-bound or bandwidth/fixed |
 | `get_commands` | Paginated, base64-stripped command list |
 | `get_object` | One GPU object's descriptor |
 | `get_shader` | A ShaderModule's WGSL source |
@@ -177,20 +178,29 @@ needs no page changes.
 | `get_validation_errors` | Validation errors from the capture |
 | `read_buffer` | Read a live GPU buffer's current contents without a full capture |
 | `read_texture` | Read a live GPU texture/render-target region (stats + ASCII preview) |
-| `get_render_graph` | Passes in GPU order, what each reads and writes, dependencies, critical path and dependency findings |
-| `get_frame_issues` | The Frame Issues rules (mid-frame pipeline creation, redundant state, tiny draws, ...) with the commands they flag |
-| `get_bottlenecks` | Per-pass GPU time, primitives, rasterized/surviving fragments, overdraw, rejection rate and a verdict |
+| `get_render_graph` | Passes in GPU order, what each reads and writes, each attachment's load/store ops and bytes, the frame's bandwidth, dependencies, critical path and findings |
+| `get_frame_issues` | The Frame Issues rules (mid-frame pipeline creation, redundant state, tiny draws, mergeable and reopened passes, ...) with the commands they flag |
+| `get_bottlenecks` | Per-pass GPU time, primitives, rasterized/surviving fragments, overdraw, rejection rate, hidden-surface-removal report and a verdict |
 | `get_overdraw` | Fragments per pixel of a render target: stats, histogram, hottest region, text heat map |
 | `get_pixel_history` | Every clear, load and fragment that touched one pixel, with its fate and value |
 | `get_shader_flame_graph` | Frame or single-shader cost, ranked by pass, pipeline, stage and statement |
 | `measure_shader_cost` | Per-statement GPU cost of one draw's or dispatch's shader, measured by replay |
 | `debug_shader` | Run one vertex, fragment or compute invocation on the CPU: inputs, outputs, watched-variable trace |
-| `compare_captures` | What changed between two captures: GPU time, passes, commands, objects, shaders, issues |
+| `compare_captures` | What changed between two captures: GPU time, modeled bandwidth, passes, commands, objects, shaders, issues |
 | `replace_shader` | Swap a live shader module's WGSL on the page (the page renders with it next frame) |
 | `restore_shader` | Undo `replace_shader` |
 
 For **performance analysis**, capture with `profilePasses: true` (a performance
 request implies it) so passes carry GPU timings, then call `analyze_performance`.
+
+`get_capture_summary`, `analyze_performance`, `get_render_graph`,
+`get_frame_issues` and `get_bottlenecks` take an optional `frame` (0 = first
+captured frame) to analyze one frame of a multi-frame capture.
+
+On a **tile-based GPU** (Apple silicon, mobile) per-pass timestamps overlap and
+can't rank passes. See [Diagnosing a Tile-Based GPU](../docs/tile_gpu.md) for
+the workflow: bandwidth, mergeable passes, hidden-surface removal, then
+`ablate_passes` on the device.
 
 The analysis tools (`get_render_graph` through `compare_captures`) run the
 DevTools Capture panel's own code, bundled into

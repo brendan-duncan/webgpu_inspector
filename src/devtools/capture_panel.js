@@ -31,6 +31,7 @@ import { CaptureTextureViewer } from "./capture_texture_viewer.js";
 import { addShaderAnalysisView, buildFrameShaderAnalysis } from "./shader_analysis_view.js";
 import { buildFrameFlameGraph } from "./frame_flamegraph.js";
 import { buildFrameRenderGraph } from "./render_graph.js";
+import { classifyGpu, rasterAttachment } from "./capture_model.js";
 import { buildRenderGraphView } from "./render_graph_view.js";
 import { analyzeFrameIssues } from "./frame_issues.js";
 import { buildFrameIssuesView, markCommandIssues } from "./frame_issues_view.js";
@@ -155,7 +156,8 @@ export class CapturePanel {
           state.commands,
           self.database,
           state.statistics,
-          "__buildVersion"
+          "__buildVersion",
+          state.frames
         ))
         .catch((e) => console.error("Failed to save capture:", e));
     });
@@ -548,7 +550,7 @@ export class CapturePanel {
    * @param {Array<Command>} commands - Array of commands for the frame.
    */
   _captureFrameResults(frame, commands) {
-    this._buildCaptureTab({ frame, commands, source: "live", captureData: this._captureData });
+    this._buildCaptureTab({ frame, commands, source: "live", captureData: this._captureData, frames: this._captureData?.frames ?? null });
   }
 
   /**
@@ -570,6 +572,8 @@ export class CapturePanel {
       source,
       commands,
       statistics: init.statistics || new CaptureStatistics(),
+      // Where each captured frame starts in `commands` (saved with the capture).
+      frames: init.frames ?? null,
       frameImages: null,
       frameImageList: [],
       passEncoderCommands: new Map(),
@@ -1278,7 +1282,8 @@ export class CapturePanel {
       state.commands,
       this.database,
       state.statistics,
-      "__buildVersion"
+      "__buildVersion",
+      state.frames
     );
   }
 
@@ -1509,6 +1514,7 @@ export class CapturePanel {
         frame: imported.frame,
         commands: imported.commands,
         statistics: imported.statistics,
+        frames: imported.frames,
         importedObjectIds: imported.importedObjectIds,
         source: filename || "imported"
       });
@@ -1533,7 +1539,10 @@ export class CapturePanel {
   }
 
   /**
-   * Gets the texture from a render pass attachment.
+   * Gets the texture from a render pass attachment: the image there is to
+   * look at, so the resolve target of a multisampled attachment (which can't
+   * be read back itself). For the texture the pass rasterizes into — its
+   * sample count, format and size — pass rasterAttachment(attachment).
    * @param {Object} attachment - The attachment object.
    * @returns {Object|null} The texture or null.
    */
@@ -2833,6 +2842,8 @@ export class CapturePanel {
     const panel = buildRenderGraphView(graph, {
       onSelectCommand: (command) => self._selectCommand(state, command),
       onInspect: (object) => self.window.inspectObject(object),
+      gpu: this._captureGpu(),
+      canvas: this._captureCanvas(),
     });
     this._addReportTab("Render Graph", panel);
     this._captureTab.setActivePanel(panel);
@@ -2845,6 +2856,7 @@ export class CapturePanel {
     const panel = buildBottleneckView({
       commands: state.commands,
       database: this.database,
+      gpu: this._captureGpu(),
       device: this.window?.device ?? null,
       getTextureFromAttachment: (attachment) => this._getTextureFromAttachment(attachment),
       onSelectCommand: (command) => this._selectCommand(state, command),
@@ -2874,13 +2886,58 @@ export class CapturePanel {
   }
 
   /**
+   * The GPU the page runs on, classified ({ vendor, architecture, tileBased }),
+   * from its adapter: the live one, or the one an imported capture carries.
+   * @returns {Object|null}
+   */
+  _captureGpu() {
+    const adapters = [...this.database.adapters.values()];
+    for (const object of this.database.capturedObjects.values()) {
+      if (object?.constructor?.className === "Adapter") {
+        adapters.push(object);
+      }
+    }
+    for (const adapter of adapters) {
+      const gpu = classifyGpu(adapter.descriptor);
+      if (gpu && (gpu.vendor || gpu.architecture || gpu.description)) {
+        return gpu;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The page's largest canvas, as the bandwidth model's reference target. Its
+   * size is the canvas texture's when one was acquired (the size recorded at
+   * configure() goes stale when the page resizes its canvas).
+   * @returns {Object|null}
+   */
+  _captureCanvas() {
+    let best = null;
+    for (const [id, context] of this.database.canvasContexts) {
+      const desc = context.descriptor ?? {};
+      const texture = this._getObject(-id);
+      const canvas = {
+        width: texture?.width || desc.width || 0,
+        height: texture?.height || desc.height || 0,
+        format: texture?.descriptor?.format ?? desc.format,
+      };
+      if (canvas.width > 0 && canvas.height > 0 && (!best || canvas.width * canvas.height > best.width * best.height)) {
+        best = canvas;
+      }
+    }
+    return best;
+  }
+
+  /**
    * Run the frame-level rules over a capture tab's commands, mark the commands
    * they flag, and show the issue count on the Frame Issues button.
    * @param {Object} state - The capture tab's state.
    */
   _analyzeFrameIssues(state) {
     try {
-      state.frameIssues = analyzeFrameIssues(state.commands, this._captureResolver(), { graph: this._getRenderGraph(state) });
+      state.frameIssues = analyzeFrameIssues(state.commands, this._captureResolver(),
+        { graph: this._getRenderGraph(state), tileBased: this._captureGpu()?.tileBased === true });
     } catch (e) {
       console.error("Frame issue analysis failed:", e);
       state.frameIssues = { findings: [], byCommand: new Map(), error: e };
@@ -4338,8 +4395,11 @@ export class CapturePanel {
 
     renderCommandSummary(commandInfo, command, {
       getAttachmentFormat: (attachment) => {
-        const texture = this._getTextureFromAttachment(attachment);
-        return texture ? `${texture.descriptor.format} ${texture.resolutionString}` : null;
+        // What the pass renders into: the attachment's own texture, not its
+        // resolve target, so a multisampled attachment reads as one.
+        const texture = this._getTextureFromAttachment(rasterAttachment(attachment));
+        const samples = texture?.descriptor?.sampleCount ?? 1;
+        return texture ? `${texture.descriptor.format} ${texture.resolutionString}${samples > 1 ? ` ${samples}x MSAA` : ""}` : null;
       },
       getDrawTopology: (cmd) => {
         const state = this._getPipelineState(cmd);

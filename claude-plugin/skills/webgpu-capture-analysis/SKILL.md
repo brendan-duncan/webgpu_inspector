@@ -29,11 +29,16 @@ by the metadata's `payloadTable`. Don't parse one by hand — pass the path to
 - `objects` — map of numeric id to a record: `{ id, type, label, descriptor,
   stacktrace, ... }`. Types: `Adapter`, `Device`, `Buffer`, `Texture`,
   `TextureView`, `Sampler`, `BindGroup`, `BindGroupLayout`, `PipelineLayout`,
-  `RenderPipeline`, `ComputePipeline`, `ShaderModule`, `RenderBundle`.
+  `RenderPipeline`, `ComputePipeline`, `ShaderModule`, `RenderBundle`,
+  `CanvasContext` (its descriptor has the canvas `width`/`height` and, for a
+  canvas in a document, `cssWidth`/`cssHeight`/`devicePixelRatio`). The
+  `Adapter` descriptor has `vendor` and `architecture`.
 - `commands` — ordered array of `{ index, method, object, args, result, ... }`.
   `object` is the GPU object the method was called on; `args` are its
   arguments. References to GPU objects appear as `{ "__id": N, "__class": ...,
   "__label": ... }`.
+- `frames` — where each captured frame starts: `[{ frame, commandStart,
+  commandCount }]`. Absent in older captures, which are read as one frame.
 - `validationErrors` — WebGPU validation errors raised during the capture.
 - Large buffer/texture payloads live out-of-band (referenced by
   `__payloadId`); the MCP tools strip them, so you see `__base64Omitted`
@@ -69,7 +74,17 @@ To debug a specific draw (e.g. "this draw read a vertex attribute as 0"):
   buffers' bytes; recapture with `payloads: "all"` then.
 - `get_frame_issues` runs the Frame Issues rules and `get_render_graph` shows
   the pass dependencies (results nothing reads, overwritten before read, reads
-  of discarded attachments).
+  of discarded attachments). In a pass's `writes`, `dropped` means the pass
+  ended with storeOp "discard", `discards` that the write kept nothing of what
+  was there (a clear), and `overwrittenBeforeRead` that a later pass replaced
+  the result before anything read it.
+
+A capture can hold several frames. `get_capture_summary` lists them in
+`summary.frames` (`frame`, `commandRange`, pass and draw counts, `gpuMs`,
+`mainTarget`). By default every tool covers all frames together;
+`get_capture_summary`, `analyze_performance`, `get_render_graph`,
+`get_frame_issues` and `get_bottlenecks` take `frame` (0 = first) for one.
+Command indices are the capture's either way.
 
 To try a shader fix on the live page, `replace_shader(shaderId, code)` swaps the
 module's WGSL (it reports validation errors), then check with `screenshot_page`
@@ -114,6 +129,14 @@ take the GPU-timed path **by default, without being asked to enable it**:
 6. After a change, recapture and `compare_captures(captureA, captureB)` to show
    what moved.
 
+Before trusting per-pass GPU times, read `timing` (in `get_capture_summary`'s
+summary and in the results of `analyze_performance`, `get_render_graph`,
+`get_frame_issues` and `get_bottlenecks`). `{ reliable: false, reason }` means
+the pass timestamps overlap, sum to more than the frame, or are quantized.
+`analyze_performance` and `get_bottlenecks` then rank by modeled workload
+(`rankedBy` says which; `workloadPercent` / `workloadShare` replace
+`gpuPercent` / `share`): report that, and don't quote per-pass ms as costs.
+
 The GPU-replay tools (`get_bottlenecks`' counts, `get_overdraw`,
 `measure_shader_cost`, `measureDrawTimes`) need a browser from `launch_browser`
 or `attach_browser`; they replay the capture in a tab of their own.
@@ -127,6 +150,70 @@ Notes:
   MSAA × area × blend, plus a WGSL fragment-complexity scan). To *confirm* fillrate,
   reduce the render-target resolution and re-measure: GPU time scaling ~linearly with
   pixel count ⇒ per-pixel (fillrate/fragment) bound; flat ⇒ vertex/geometry/CPU bound.
+
+## Tile-based GPUs
+
+Apple silicon and mobile GPUs (Arm Mali, Qualcomm Adreno, PowerVR) render in
+tiles: every render pass loads its attachments into tile memory and stores them
+back, and the work of consecutive passes interleaves. Two consequences decide
+how to analyze them. Pass boundaries on full-screen targets are the cost to
+look for first. And **per-pass timestamps are not trustworthy there** (on
+Apple GPUs they overlap), so never rank passes by `durationMs` / `gpuMs` on
+such a GPU, even if `timing` happens to read reliable.
+
+`gpu: { vendor, architecture, tileBased }` is in `get_capture_summary`'s
+summary and in the results of `get_render_graph`, `get_frame_issues`,
+`get_bottlenecks` and `analyze_performance`. `tileBased` is `true`, `false`,
+or `null` when the adapter info doesn't say. When it is `true`, `unread-store`,
+`msaa-store`, `mergeable-passes`, `reopened-target`, `copy-through-pass` and
+the hidden-surface-removal rules are raised one severity level.
+
+Look at these in order:
+
+1. **Bandwidth total** — `get_render_graph`'s `bandwidth`: `loadBytes`,
+   `storeBytes`, `copyBytes`, `totalBytes`, `fullScreenEquivalents` (one = one
+   load or store of the canvas-sized `reference` target) and
+   `fullScreenPasses.count`. `bandwidth.largestPasses` and each pass's
+   `loadBytes` / `storeBytes` / `attachments[]` (raw `loadOp` / `storeOp`,
+   `format`, size, `sampleCount`, `resolve`) show where it goes. This is a
+   model computed from the capture (pixels x bytes per pixel x samples), so it
+   is deterministic and valid whatever machine analyzes the capture. Pass
+   `frame` for a multi-frame capture.
+2. **Passes that should not be separate** — the findings `mergeable-passes`
+   (`details[]`: `earlier`, `later`, `bytesSaved`, and `moved`, the passes in
+   between that must run before the first or after the second),
+   `reopened-target` (`details[]`: `reloadBytes`, `reason`, `reasonText`,
+   `blockedBy`; reasons `intervening-pass`, `samples-earlier-attachment`,
+   `different-attachments`, `clears-shared-attachment`, `shared-resource`) and
+   `copy-through-pass`; then `unread-store`, `msaa-store` and
+   `bound-never-written`.
+3. **Hidden-surface removal** — `get_bottlenecks`' per-pass
+   `hiddenSurfaceRemoval` (`unskippableDraws`, `unskippableDrawShare`,
+   `byFeature`, and `unskippableFragmentShare` when fragments were measured)
+   and the findings `discard-in-opaque-pass` and `opaque-after-alpha-test`. A
+   draw whose fragment shader can `discard` or write `frag_depth` (found in the
+   shader's syntax tree from the entry point), or whose pipeline uses
+   alpha-to-coverage, is shaded even where hidden.
+4. **Resolution** — each pass's `resolutionScale` (target width / canvas
+   width) and `summary.frames[].mainTarget` across frames: an app may be
+   holding its frame rate by rendering fewer pixels.
+5. **Measure on the device** — `get_frame_stats` for `gpuLatencyMs` (last
+   submit to `onSubmittedWorkDone`; no timestamp queries, not capped by vsync),
+   then `ablate_passes` (optionally `pass: "<label or regex>"`). Per pass it
+   reports what a 1x1 scissor (`scissor`) and dropping the draws
+   (`skip-draws`) save in `frameIntervalMs` and `gpuLatencyMs`, and a
+   `classification`: `fragment-bound`, `geometry-bound`, `mixed`, or
+   `bandwidth/fixed` (neither helps: the cost is the pass's loads and stores,
+   or the pass is cheap). The frame interval is capped by vsync (`vsyncCapped`),
+   which is why GPU latency is reported too; `basis` says which was used. The
+   page renders wrong images during the run and is restored afterwards; tell
+   the user before running it on a page they are watching. Passes need labels.
+6. **After a fix** — `compare_captures` reports the change in `bandwidth`
+   (`loadBytes`, `storeBytes`, `totalBytes`, `fullScreenEquivalents`) and per
+   pass (`bandwidthBytes`), with no timings needed.
+
+`docs/tile_gpu.md` in the repository is the user-facing version of this, with a
+worked example.
 
 ## What to look for
 
@@ -152,7 +239,8 @@ Notes:
 
 **Pass structure**
 - Excess `beginRenderPass` calls — each pass has fixed cost; merge where the
-  attachments allow.
+  attachments allow (`mergeable-passes` finds them, `reopened-target` says why
+  a pair can't merge).
 - `loadOp: "load"` where `"clear"` would do (forces an attachment read), or
   `storeOp: "store"` on attachments whose result is never used.
 - Depth/stencil attachment configuration vs. what the draws need.

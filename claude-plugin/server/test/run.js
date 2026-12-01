@@ -17,7 +17,9 @@ import {
   decodeVertexBufferBytes,
   decodeVertexBuffer,
   diffDraws,
-  summarize
+  summarize,
+  analyzePerformance,
+  analyzeRenderPasses
 } from "../analysis.js";
 import { CaptureStore } from "../capture-store.js";
 import { Bridge } from "../bridge.js";
@@ -377,6 +379,160 @@ await test("Bridge start() on a busy port falls back to an OS-assigned port", as
   } finally {
     await holder.stop();
   }
+});
+
+// --- Tile-based GPU diagnosis: targets, order, frames, GPU class, timing ------
+
+// Two encoders recorded as "post" then "scene" but submitted scene first; an
+// MSAA scene pass with depth; timestamps that overlap as on a tile-based GPU.
+function deferredCapture({ vendor = "apple", overlap = true } = {}) {
+  const r = (id) => ({ __id: id });
+  const pass = (enc, id, label, descriptor, timing) => [
+    { class: "GPUCommandEncoder", method: "beginRenderPass", object: enc, result: id, args: [{ label, ...descriptor }], ...timing },
+    { class: "GPURenderPassEncoder", method: "draw", object: id, args: [3] },
+    { class: "GPURenderPassEncoder", method: "end", object: id, args: [] }
+  ];
+  const t = (start, duration) => ({ startTime: start, endTime: start + duration, duration });
+  return {
+    schemaVersion: "1.1",
+    frame: 3,
+    frameStats: { avgFrameMs: 33.3, refreshMs: 16.7, cpuSubmitMs: 2, skippedTotal: 0 },
+    objects: {
+      1: { type: "Adapter", descriptor: { vendor, architecture: "" } },
+      2: { type: "CanvasContext", descriptor: { format: "bgra8unorm", width: 1280, height: 720, cssWidth: 640, cssHeight: 360, devicePixelRatio: 2 } },
+      10: { type: "Texture", label: "msaa color", descriptor: { size: [640, 360, 1], format: "rgba16float", sampleCount: 4 } },
+      11: { type: "Texture", label: "msaa depth", descriptor: { size: [640, 360, 1], format: "depth24plus-stencil8", sampleCount: 4 } },
+      12: { type: "Texture", label: "resolved", descriptor: { size: [640, 360, 1], format: "rgba16float" } },
+      13: { type: "Texture", label: "canvas", descriptor: { size: [1280, 720, 1], format: "bgra8unorm" } },
+      20: { type: "TextureView", texture: r(10), descriptor: {} },
+      21: { type: "TextureView", texture: r(11), descriptor: {} },
+      22: { type: "TextureView", texture: r(12), descriptor: {} },
+      23: { type: "TextureView", texture: r(13), descriptor: {} }
+    },
+    commands: [
+      { class: "GPUDevice", method: "createCommandEncoder", object: 0, args: [], result: 200 },
+      ...pass(200, 201, "post", { colorAttachments: [{ view: r(23), loadOp: "clear", storeOp: "store" }] },
+        overlap ? t(1, 9.111111) : t(20, 2.111111)),
+      { class: "GPUCommandEncoder", method: "finish", object: 200, args: [], result: 202 },
+      { class: "GPUDevice", method: "createCommandEncoder", object: 0, args: [], result: 100 },
+      ...pass(100, 101, "scene", {
+        colorAttachments: [{ view: r(20), resolveTarget: r(22), loadOp: "clear", storeOp: "discard" }],
+        depthStencilAttachment: { view: r(21), depthLoadOp: "clear", depthStoreOp: "discard" }
+      }, overlap ? t(0, 9.555555) : t(0, 9.555555)),
+      { class: "GPUCommandEncoder", method: "finish", object: 100, args: [], result: 102 },
+      { class: "GPUQueue", method: "submit", object: 5, args: [[r(102), r(202)]] }
+    ],
+    validationErrors: []
+  };
+}
+
+await test("analyzeRenderPasses counts depth bytes and the MSAA texture, in execution order", () => {
+  const passes = analyzeRenderPasses(deferredCapture());
+  // Recorded post-then-scene, executed scene-then-post.
+  assert.deepEqual(passes.map((p) => p.label), ["scene", "post"]);
+  assert.deepEqual(passes.map((p) => p.executionIndex), [0, 1]);
+  assert.deepEqual(passes.map((p) => p.pass), [1, 0], "pass keeps its recorded-order number");
+  const scene = passes[0].target;
+  assert.equal(scene.sampleCount, 4, "the attachment's own texture, not its resolve target");
+  assert.equal(scene.colorBytesPerPixel, 8);
+  assert.equal(scene.depthBytesPerPixel, 5);
+  assert.equal(scene.bytesPerPixel, 13);
+  assert.equal(scene.depthFormat, "depth24plus-stencil8");
+  assert.equal(passes[0].fillWorkload, 640 * 360 * 4 * 13);
+  assert.equal(passes[0].resolutionScale, 0.5);
+  assert.equal(passes[1].resolutionScale, 1);
+});
+
+await test("summarize reports the GPU, the canvas and whether the timestamps can be ranked", () => {
+  const s = summarize(deferredCapture());
+  assert.deepEqual(s.gpu, { vendor: "apple", architecture: "", tileBased: true, family: "Apple GPU" });
+  assert.equal(s.canvas.width, 1280);
+  assert.equal(s.canvas.devicePixelRatio, 2);
+  assert.equal(s.timing.reliable, false);
+  assert.match(s.timing.reason, /overlap/);
+  assert.equal(s.gpuTiming.slowestPass, undefined, "no slowest pass is named from overlapping timestamps");
+  const ok = summarize(deferredCapture({ vendor: "nvidia", overlap: false }));
+  assert.equal(ok.gpu.tileBased, false);
+  assert.deepEqual(ok.timing, { reliable: true });
+  assert.equal(ok.gpuTiming.slowestPass.label, "scene");
+  assert.equal(summarize(syntheticCapture()).gpu.tileBased, null, "no adapter info: unknown, not false");
+});
+
+await test("analyzePerformance ranks by modeled workload when the timestamps are not reliable", () => {
+  const unreliable = analyzePerformance(deferredCapture());
+  assert.equal(unreliable.timing.reliable, false);
+  assert.match(unreliable.rankedBy, /modeled fill workload/);
+  // post: 1280x720 x 4 = 3.7M; scene: 640x360 x 4 samples x 13 = 12.0M.
+  assert.deepEqual(unreliable.passes.map((p) => p.label), ["scene", "post"]);
+  assert.ok(unreliable.passes.every((p) => p.gpuPercent === undefined));
+  assert.equal(unreliable.passes[0].workloadPercent, 76.5);
+  assert.ok(!unreliable.issues.some((i) => i.code === "gpu-hotspot"));
+  assert.ok(unreliable.suggestions.some((x) => /Tile-based GPU/.test(x)));
+  assert.ok(unreliable.suggestions.some((x) => /ablate_passes/.test(x)));
+  const reliable = analyzePerformance(deferredCapture({ vendor: "nvidia", overlap: false }));
+  assert.equal(reliable.rankedBy, "GPU ms");
+  assert.equal(reliable.passes[0].label, "scene");
+  assert.equal(reliable.passes[0].gpuPercent, 81.9);
+  assert.ok(reliable.issues.some((i) => i.code === "gpu-hotspot"));
+});
+
+await test("a multi-frame capture lists its frames and can be analyzed one frame at a time", () => {
+  const one = deferredCapture({ overlap: false }).commands;
+  // The second frame renders its scene at a lower resolution.
+  const cap = deferredCapture({ overlap: false });
+  cap.objects[14] = { type: "Texture", label: "msaa color low", descriptor: { size: [320, 180, 1], format: "rgba16float", sampleCount: 4 } };
+  cap.objects[24] = { type: "TextureView", texture: { __id: 14 }, descriptor: {} };
+  const second = JSON.parse(JSON.stringify(one));
+  const scene = second.find((c) => c.method === "beginRenderPass" && c.args[0].label === "scene");
+  scene.args[0].colorAttachments[0].view = { __id: 24 };
+  delete scene.args[0].depthStencilAttachment;
+  cap.commands = [...one, ...second];
+  cap.frames = [
+    { frame: 3, commandStart: 0, commandCount: one.length },
+    { frame: 4, commandStart: one.length, commandCount: second.length }
+  ];
+  const s = summarize(cap);
+  assert.equal(s.frameCount, 2);
+  assert.equal(s.stats.renderPasses, 4, "the default is still every frame together");
+  assert.match(s.framesNote, /2 frames/);
+  assert.deepEqual(s.frames.map((f) => [f.frame, f.frameNumber, f.renderPasses, f.draws]), [[0, 3, 2, 2], [1, 4, 2, 2]]);
+  assert.deepEqual(s.frames[0].commandRange, [0, one.length - 1]);
+  assert.equal(s.frames[0].gpuMs, 11.667);
+  // Both passes have one draw, so the larger target is the main one.
+  assert.deepEqual(s.frames[0].mainTarget, { width: 1280, height: 720, pass: "post" });
+  const f1 = summarize(cap, { frame: 1 });
+  assert.equal(f1.selectedFrame, 1);
+  assert.equal(f1.stats.renderPasses, 2);
+  assert.equal(f1.totalCommands, second.length);
+  assert.equal(f1.passes[0].commandRange[0], one.length + 1, "command indices stay the capture's");
+  const p1 = analyzePerformance(cap, { frame: 1 });
+  assert.deepEqual(p1.frame, { frame: 1, of: 2 });
+  assert.deepEqual(p1.passes.find((p) => p.label === "scene").target.width, 320);
+  assert.equal(p1.passes.find((p) => p.label === "scene").resolutionScale, 0.25);
+  assert.equal(analyzePerformance(cap, { frame: 0 }).passes.find((p) => p.label === "scene").resolutionScale, 0.5);
+  assert.throws(() => summarize(cap, { frame: 5 }), /frames 0 to 1/);
+  // A capture without frame boundaries is one frame, as before.
+  assert.equal(summarize(syntheticCapture()).frameCount, 1);
+  assert.equal(summarize(syntheticCapture()).frames, undefined);
+});
+
+await test("the bridge forwards a pass ablation request and its result", async () => {
+  const bridge = new Bridge({ port: 0, host: "127.0.0.1" });
+  const sent = [];
+  bridge._listening = true;
+  bridge._pages.set("p1", { pageId: "p1", ws: { send: (text) => sent.push(JSON.parse(text)) } });
+  const pending = bridge.requestAblatePasses({ pass: "gbuffer", frames: 30 });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, "ablatePasses");
+  assert.equal(sent[0].pass, "gbuffer");
+  assert.equal(sent[0].frames, 30);
+  assert.equal(sent[0].warmupFrames, 20);
+  assert.deepEqual(sent[0].modes, ["scissor", "skip-draws"]);
+  bridge._onPageMessage(bridge._pages.get("p1"), { type: "ablateResult", requestId: sent[0].requestId, passes: [{ pass: "gbuffer" }] });
+  assert.equal((await pending).passes[0].pass, "gbuffer");
+  const failing = bridge.requestAblatePasses({});
+  bridge._onPageMessage(bridge._pages.get("p1"), { type: "ablateResult", requestId: sent[1].requestId, error: "no labels" });
+  await assert.rejects(failing, /no labels/);
 });
 
 // --- Summary ---------------------------------------------------------------

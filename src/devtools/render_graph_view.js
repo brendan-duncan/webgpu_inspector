@@ -5,6 +5,8 @@ import { Select } from "./widget/select.js";
 import { Span } from "./widget/span.js";
 import { TextInput } from "./widget/text_input.js";
 import { analyzeRenderGraph, groupResourceRows, usageClass } from "./render_graph.js";
+import { describeBandwidth, summarizeBandwidth } from "./bandwidth.js";
+import { formatByteSize } from "./capture_model.js";
 
 /**
  * The Render Graph view: a captured frame drawn as the passes it ran and the
@@ -34,6 +36,10 @@ const MAX_DETAIL_USES = 40;
  * @param {Object} options
  * @param {(command:Object)=>void} options.onSelectCommand - jump to a command in the command list
  * @param {(object:Object)=>void} options.onInspect - show an object in the Inspect panel
+ * @param {Object} [options.gpu] - the capture's GPU, from classifyGpu: on a tile-based
+ *   one the bandwidth suggestions are raised a severity level
+ * @param {Object} [options.canvas] - the capture's canvas, from captureCanvas: the
+ *   reference for the bandwidth line's full-screen equivalents
  * @returns {Div} the panel
  */
 export function buildRenderGraphView(graph, options) {
@@ -58,6 +64,11 @@ class RenderGraphView {
 
     this.panel = new Div(null, { class: "render-graph" });
     this._status = new Div(this.panel, { class: "render-graph-summary" });
+    // What the frame's passes load and store, modeled from their attachments (bandwidth.js).
+    this._bandwidth = summarizeBandwidth(graph.nodes, { canvas: options?.canvas });
+    this._bandwidthLine = new Div(this.panel, { class: "render-graph-summary" });
+    this._bandwidthLine.text = this._bandwidthText();
+    this._bandwidthLine.tooltip = "Modeled, not measured: pixels x bytes per pixel x samples for each attachment a pass loads (loadOp \"load\") and stores (storeOp \"store\", plus resolves), and the bytes texture copies move. On a tile-based GPU each is a copy between memory and the tile.";
     for (const warning of graph.warnings) {
       new Div(this.panel, { class: "flame-note", text: warning });
     }
@@ -91,7 +102,7 @@ class RenderGraphView {
   }
 
   _renderSuggestions() {
-    const { findings } = analyzeRenderGraph(this._graph);
+    const { findings } = analyzeRenderGraph(this._graph, { tileBased: this._options?.gpu?.tileBased === true });
     this._findings = findings;
     if (!findings.length) {
       new Div(this._suggestions, { class: "perf-empty", text: "No suggestions: the graph's rules found nothing to report about this frame's dependencies." });
@@ -558,10 +569,37 @@ class RenderGraphView {
     }
   }
 
+  // The frame's modeled bandwidth as one line; empty when no pass has attachments.
+  _bandwidthText() {
+    const b = this._bandwidth;
+    if (!b.totalBytes) {
+      return "";
+    }
+    const parts = [`Bandwidth (modeled): ${describeBandwidth(b)}`];
+    if (b.fullScreenEquivalents && b.reference) {
+      parts.push(`${b.fullScreenEquivalents.total} full-screen equivalents of the ${b.reference.width}x${b.reference.height} ${b.reference.format} ${b.reference.source}`);
+      parts.push(`${_plural(b.fullScreenPasses.count, "full-screen pass", "full-screen passes")}`);
+    }
+    const gpu = this._options?.gpu;
+    if (gpu?.tileBased === true) {
+      parts.push(`tile-based GPU (${gpu.family ?? gpu.vendor}): each load and store is a copy`);
+    }
+    return parts.join(", ");
+  }
+
   _nodeTooltip(node) {
     const parts = [node.label];
     if (node.durationMs !== null) {
       parts.push(`${node.durationMs.toFixed(3)} ms`);
+    }
+    if (node.kind === "render" && node.attachments?.length) {
+      const target = node.attachments[0];
+      parts.push(`${target.width}x${target.height}${target.sampleCount > 1 ? ` ${target.sampleCount}x MSAA` : ""}, ${describeBandwidth(node) || "loads and stores nothing"}`);
+      for (const a of node.attachments) {
+        parts.push(`  ${a.kind === "color" ? `color ${a.index}` : "depth-stencil"} ${a.format}: ${a.readOnly ? "read-only" : `${a.loadOp ?? "-"} / ${a.storeOp ?? "-"}`}${a.resolve ? " + resolve" : ""}`);
+      }
+    } else if (node.copyBytes) {
+      parts.push(`copies ${formatByteSize(node.copyBytes)}`);
     }
     if (node.draws) {
       parts.push(_plural(node.draws, node.kind === "compute" ? "dispatch" : "draw", node.kind === "compute" ? "dispatches" : "draws"));

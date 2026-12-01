@@ -124,6 +124,9 @@ export class LocalCaptureStore {
     // Track the frame number of the first captured frame so the export reports
     // a meaningful `frame` field. Defaults to 0 if nothing was captured.
     this._firstFrame = null;
+    // Where each captured frame starts in `_commands`: { frame, commandStart,
+    // commandCount }, exported as the capture's `frames`.
+    this._frames = [];
     // commandId -> array of CaptureBufferData messages that arrived before the
     // corresponding command record. Drained when the command lands.
     this._pendingBufferData = new Map();
@@ -152,6 +155,7 @@ export class LocalCaptureStore {
     this._commands = [];
     this._currentSlot = null;
     this._firstFrame = null;
+    this._frames = [];
     this._pendingBufferData.clear();
     this._pendingPools = null;
     this._timestampBytes = null;
@@ -168,6 +172,7 @@ export class LocalCaptureStore {
     this._commands = [];
     this._currentSlot = null;
     this._firstFrame = null;
+    this._frames = [];
     this._pendingBufferData.clear();
     this._pendingPools = null;
     this._timestampBytes = null;
@@ -252,7 +257,9 @@ export class LocalCaptureStore {
     if (existing) {
       // Re-add of an existing id (the wrapper does this for some types).
       existing.descriptor = descriptor;
-      existing.stacktrace = message.stacktrace || "";
+      // A re-add without a stacktrace (a canvas context refreshed during a
+      // capture) keeps the one the object was created with.
+      existing.stacktrace = message.stacktrace || existing.stacktrace || "";
       existing.pending = !!message.pending;
       existing.parent = message.parent;
       if (descriptor?.label) {
@@ -287,6 +294,15 @@ export class LocalCaptureStore {
     };
     if (this._firstFrame === null) {
       this._firstFrame = message.frame;
+    }
+    // One message normally carries one frame (each beginFrameCapture /
+    // endFrameCapture pair flushes); frameStarts splits one that carries more.
+    const starts = Array.isArray(message.frameStarts) && message.frameStarts.length ? message.frameStarts : [0];
+    for (let i = 0; i < starts.length; ++i) {
+      const frameCount = (i + 1 < starts.length ? starts[i + 1] : count) - starts[i];
+      if (frameCount > 0 || starts.length === 1) {
+        this._frames.push({ frame: (message.frame ?? 0) + i, commandStart: start + starts[i], commandCount: frameCount });
+      }
     }
     if (message.serial !== this._captureSerial) {
       this._captureSerial = message.serial;
@@ -597,6 +613,11 @@ export class LocalCaptureStore {
       commands: cmdRecords,
       payloadCount: collector.payloads.length
     };
+    // Where each captured frame starts in `commands`. Optional: a capture
+    // without it is read as one frame, as every capture used to be.
+    if (this._frames.length) {
+      metadata.frames = this._frames.map((f) => ({ ...f }));
+    }
 
     return { metadata, payloads: collector.payloads };
   }

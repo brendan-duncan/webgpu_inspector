@@ -87,6 +87,9 @@ export class BridgeClient {
     ws.addEventListener("close", () => {
       this._connected = false;
       this._ws = null;
+      // Nobody is left to read a running ablation's result: stop it, so the page
+      // goes back to rendering normally.
+      this._ablationCancelled = true;
       if (!this._closed) {
         this._scheduleReconnect();
       }
@@ -157,6 +160,9 @@ export class BridgeClient {
         break;
       case "restoreShader":
         this._handleRestoreShader(msg);
+        break;
+      case "ablatePasses":
+        this._handleAblatePasses(msg);
         break;
       case "ping":
         this._send({ type: "pong" });
@@ -241,26 +247,56 @@ export class BridgeClient {
     }
   }
 
+  // --- Live pass ablation ------------------------------------------------------
+
+  // Measure what render passes cost by turning them partly off on the live page
+  // (see pass_ablation.js). The page renders wrong images while this runs; the
+  // inspector restores it when the run ends, fails, or the bridge disconnects.
+  async _handleAblatePasses(msg) {
+    this._ablationCancelled = false;
+    try {
+      const result = await this._inspector.ablatePasses({
+        pass: msg.pass,
+        modes: msg.modes,
+        frames: msg.frames,
+        warmupFrames: msg.warmupFrames,
+        blockFrames: msg.blockFrames,
+        maxPasses: msg.maxPasses,
+        isCancelled: () => this._ablationCancelled || this._closed
+      });
+      this._send({ type: "ablateResult", requestId: msg.requestId, ...result });
+    } catch (e) {
+      this._send({ type: "ablateResult", requestId: msg.requestId,
+        error: (e && e.message) ? e.message : String(e) });
+    }
+  }
+
   // --- Live frame-health stats ----------------------------------------------
 
   // Sample the inspector's live frame metrics across a short window and report
   // aggregates: frame rate, dropped frames, CPU submit time, and a bound verdict.
-  // GPU time isn't available live (it's measured only during a timestamp capture),
-  // so the verdict can flag CPU-bound but defers GPU-vs-vsync to a profilePasses
-  // capture — which is the honest thing to say from live data alone.
+  // Per-pass GPU time isn't available live (it's measured only during a timestamp
+  // capture), so the verdict can flag CPU-bound but defers GPU-vs-vsync to a
+  // profilePasses capture. What is measured live, without timestamp queries, is
+  // the GPU latency of each frame in the window: from its last queue.submit() to
+  // queue.onSubmittedWorkDone() resolving. It includes the GPU-process round
+  // trip, so it is an upper bound on the frame's GPU time, not the GPU time.
   _handleFrameStats(msg) {
     const round3 = (v) => Math.round(v * 1000) / 1000;
     const durationMs = Math.min(Math.max((msg.durationMs | 0) || 1000, 100), 10000);
-    let start, startTime;
+    let start, startTime, frameTimes;
     try {
       start = this._inspector.getFrameStats();
       startTime = performance.now();
+      // Resolves a little after the window, once the last frames' work is done.
+      frameTimes = this._inspector.measureFrameTimes(durationMs);
     } catch (e) {
       this._send({ type: "frameStatsResult", requestId: msg.requestId,
         error: (e && e.message) ? e.message : String(e) });
       return;
     }
-    setTimeout(() => {
+    const roundStats = (s) => (s ? { mean: round3(s.mean), p50: round3(s.p50), p90: round3(s.p90), samples: s.samples } : null);
+    setTimeout(async () => {
       try {
         const end = this._inspector.getFrameStats();
         const elapsedMs = performance.now() - startTime;
@@ -269,6 +305,7 @@ export class BridgeClient {
         const fps = elapsedMs > 0 ? (framesRendered / (elapsedMs / 1000)) : 0;
         const budget = end.refreshMs > 0 ? end.refreshMs : end.avgFrameMs;
         const cpuBound = end.cpuSubmitMs > 0 && budget > 0 && (end.cpuSubmitMs / budget) > 0.8;
+        const times = await frameTimes;
         this._send({
           type: "frameStatsResult",
           requestId: msg.requestId,
@@ -280,6 +317,9 @@ export class BridgeClient {
           worstFrameMs: round3(end.worstFrameMs),
           cpuSubmitMs: round3(end.cpuSubmitMs),
           refreshMs: round3(end.refreshMs),
+          frameIntervalMs: roundStats(times.frameIntervalMs),
+          gpuLatencyMs: roundStats(times.gpuLatencyMs),
+          gpuLatencyNote: "From each frame's last queue.submit() to queue.onSubmittedWorkDone() resolving: no timestamp queries, not capped by vsync, and it includes the GPU-process round trip. An upper bound on the frame's GPU time.",
           bound: cpuBound ? "CPU" : "GPU/vsync"
         });
       } catch (e) {

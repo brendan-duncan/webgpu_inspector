@@ -26,6 +26,8 @@ import { measureStatementCosts } from "./ablation_measure.js";
 import { analyzePasses, collectPassStats, measurePasses } from "./bottleneck_report.js";
 import { buildBindGroups, collectVertexBufferData, decodeIndexArray, makeVertexRunner } from "./stage_debug_utils.js";
 import { fetchVertexInputs } from "./vertex_fetcher.js";
+import { analyzeTimingReliability, captureCanvas, captureFrames, captureGpu, hasFrameBoundaries, rasterAttachment, selectFrame, timedPassSpans } from "./capture_model.js";
+import { nodeTarget, summarizeBandwidth } from "./bandwidth.js";
 import { assembleTriangles, buildFragmentQuad } from "./fragment_debug.js";
 import { cpuFragmentOutputs, outputsByKey } from "./shader_gpu_compare.js";
 
@@ -55,6 +57,11 @@ export async function openCapture(data, payloads) {
     }
   }
   const getObject = (id) => (id === undefined || id === null ? null : database.getObject(id));
+  // The texture there is to look at for an attachment: its resolve target when
+  // it has one (a multisampled texture can't be read back), else its view's.
+  // This is what the analyses that match a texture the caller picked (pixel
+  // history, overdraw, the replays) want. For what a pass rasterizes into —
+  // sample count, format, size — use getRasterTexture.
   const getTextureFromAttachment = (attachment) => {
     if (!attachment) {
       return null;
@@ -66,13 +73,20 @@ export async function openCapture(data, payloads) {
     const view = getObject(ref?.__id);
     return view ? database.getTextureFromView(view) : null;
   };
+  const getRasterTexture = (attachment) => getTextureFromAttachment(rasterAttachment(attachment));
   return {
     data,
     database,
     commands,
     frame: imported.frame,
+    // The GPU the capture was taken on ({ vendor, architecture, tileBased }),
+    // the canvas it presents to, and where each captured frame starts.
+    gpu: captureGpu(data),
+    canvas: captureCanvas(data),
+    frames: captureFrames(data),
     getObject,
     getTextureFromAttachment,
+    getRasterTexture,
     resolver: {
       getObject,
       getTextureFromView: (view) => database.getTextureFromView(view),
@@ -170,6 +184,88 @@ function commandAt(session, index) {
 }
 
 // ---------------------------------------------------------------------------
+// Frames, GPU and timing context
+// ---------------------------------------------------------------------------
+
+/**
+ * The session narrowed to one captured frame (its position in the capture,
+ * 0 = first). With no frame given the session is returned as it is: every
+ * captured frame together, which is what the analyses always did.
+ */
+export function frameSession(session, frame) {
+  if (frame === undefined || frame === null) {
+    return session;
+  }
+  const root = session.root ?? session;
+  const range = selectFrame(root.data, frame);
+  const key = `frame:${range.index}`;
+  if (!root.cache.has(key)) {
+    root.cache.set(key, {
+      ...root,
+      root,
+      commands: root.commands.filter((c) => c.id >= range.commandStart && c.id < range.commandEnd),
+      frameRange: range,
+      cache: new Map(),
+    });
+  }
+  return root.cache.get(key);
+}
+
+// Which frame(s) a result covers, for the caller.
+function frameInfo(session) {
+  const root = session.root ?? session;
+  const frames = root.frames ?? [];
+  if (session.frameRange) {
+    const r = session.frameRange;
+    return { frame: r.index, of: frames.length, commandRange: [r.commandStart, r.commandEnd - 1] };
+  }
+  if (frames.length > 1) {
+    return { frame: "all", of: frames.length, note: `The capture has ${frames.length} frames and this covers all of them together; pass frame (0 to ${frames.length - 1}) for one.` };
+  }
+  return undefined;
+}
+
+function gpuInfo(session) {
+  const gpu = session.gpu;
+  if (!gpu) {
+    return { vendor: "", architecture: "", tileBased: null, note: "The capture has no adapter info." };
+  }
+  return gpu;
+}
+
+/**
+ * Whether the session's per-pass timestamps can be ranked (null: none to
+ * judge). Judged frame by frame, since passes of different frames don't
+ * share a frame interval; the first unreliable frame decides.
+ */
+function sessionTiming(session) {
+  if (!session.cache.has("timing")) {
+    const root = session.root ?? session;
+    const frameIntervalMs = root.data?.frameStats?.avgFrameMs;
+    const ranges = session.frameRange ? [session.frameRange] : (root.frames ?? []);
+    let verdict = null;
+    for (const range of ranges) {
+      const commands = session.commands.filter((c) => c.id >= range.commandStart && c.id < range.commandEnd);
+      const t = analyzeTimingReliability(timedPassSpans(commands), { frameIntervalMs });
+      if (t && !t.reliable) {
+        verdict = t;
+        break;
+      }
+      verdict ??= t;
+    }
+    session.cache.set("timing", verdict);
+  }
+  return session.cache.get("timing");
+}
+
+function timingNote(timing) {
+  if (!timing) {
+    return undefined;
+  }
+  return timing.reliable ? { reliable: true } : { reliable: false, reason: timing.reason, checks: timing.checks };
+}
+
+// ---------------------------------------------------------------------------
 // Render graph and frame issues
 // ---------------------------------------------------------------------------
 
@@ -180,33 +276,151 @@ function renderGraph(session) {
   return session.cache.get("graph");
 }
 
+function bandwidth(session) {
+  if (!session.cache.has("bandwidth")) {
+    session.cache.set("bandwidth", summarizeBandwidth(renderGraph(session).nodes, { canvas: session.canvas }));
+  }
+  return session.cache.get("bandwidth");
+}
+
+// The frame's bandwidth totals as JSON (see bandwidth.js).
+function bandwidthJson(session, { top = 8 } = {}) {
+  const b = bandwidth(session);
+  return {
+    loadBytes: b.loadBytes,
+    storeBytes: b.storeBytes,
+    resolveBytes: b.resolveBytes,
+    copyBytes: b.copyBytes,
+    totalBytes: b.totalBytes,
+    color: b.color,
+    depthStencil: b.depthStencil,
+    reference: b.reference,
+    fullScreenEquivalents: b.fullScreenEquivalents,
+    fullScreenPasses: {
+      count: b.fullScreenPasses.count,
+      passes: b.fullScreenPasses.passes.map((p) => ({ ordinal: p.node.ordinal, label: p.node.label, width: p.width, height: p.height })),
+    },
+    largestPasses: b.passes.slice(0, top).map((p) => ({
+      ordinal: p.node.ordinal,
+      label: p.node.label,
+      loadBytes: p.loadBytes,
+      storeBytes: p.storeBytes,
+      copyBytes: p.copyBytes || undefined,
+    })),
+    unknownFormats: b.unknownFormats.length ? b.unknownFormats : undefined,
+    note: "Modeled from the capture, not measured: bytes = pixels x bytes per pixel of the format x samples, for each attachment loaded (loadOp \"load\", or a read-only depth-stencil aspect) and stored (storeOp \"store\", plus resolve writes, which resolveBytes counts within storeBytes). copyBytes is what the frame's texture copies move, and totalBytes counts it twice (read and written). One full-screen equivalent is one load or store of the reference target.",
+  };
+}
+
+// A render graph finding's structured details as JSON.
+function findingDetails(f) {
+  if (!f.details) {
+    return undefined;
+  }
+  return f.details.slice(0, 20).map((d) => {
+    const out = {};
+    for (const [key, value] of Object.entries(d)) {
+      if (value && typeof value === "object" && "ordinal" in value && "label" in value) {
+        out[key] = { ordinal: value.ordinal, label: value.label };
+      } else if (key === "moved") {
+        out.moved = value.map((m) => ({ ordinal: m.node.ordinal, label: m.node.label, where: m.where }));
+      } else if (value !== null && value !== undefined && !(Array.isArray(value) && !value.length)) {
+        out[key] = value;
+      }
+    }
+    return out;
+  });
+}
+
 /** The frame's passes in GPU order, the resources between them, and the graph's findings. */
-export function getRenderGraph(session, { includeResources = true } = {}) {
+export function getRenderGraph(session, { includeResources = true, frame } = {}) {
+  session = frameSession(session, frame);
   const graph = renderGraph(session);
   const use = (u) => {
     const out = { resource: u.resource.label, usage: u.usage };
     if (u.discards) {
+      // The write keeps nothing of what was there (a clear, a whole-resource copy).
       out.discards = true;
     }
     if (u.dropped) {
+      // storeOp "discard": the result is not kept.
+      out.dropped = true;
+    }
+    if (u.mode !== "read" && u.version.producer === u.node && u.version.overwrittenBeforeRead) {
       out.overwrittenBeforeRead = true;
     }
     return out;
   };
-  const { findings } = analyzeRenderGraph(graph);
+  // A version nothing read before a later write replaced it whole.
+  for (const resource of graph.resources) {
+    for (let i = 0; i < resource.versions.length - 1; i++) {
+      const version = resource.versions[i];
+      const next = resource.versions[i + 1];
+      if (version.producer && !version.readers.length && !version.dropped &&
+          next.producer?.writes.find((w) => w.version === next)?.discards) {
+        version.overwrittenBeforeRead = true;
+      }
+    }
+  }
+  const canvas = session.canvas;
+  const attachment = (a) => {
+    const out = {
+      attachment: a.kind === "color" ? `color ${a.index}` : "depth-stencil",
+      resource: a.resource.label,
+      format: a.format,
+      width: a.width,
+      height: a.height,
+      sampleCount: a.sampleCount,
+      loadOp: a.loadOp,
+      storeOp: a.storeOp,
+    };
+    if (a.kind === "depthStencil") {
+      for (const key of ["depthLoadOp", "depthStoreOp", "stencilLoadOp", "stencilStoreOp"]) {
+        if (a[key] !== undefined && a[key] !== null) {
+          out[key] = a[key];
+        }
+      }
+      if (a.readOnly) {
+        out.readOnly = true;
+      }
+    }
+    out.resolve = a.resolve;
+    if (a.resolve) {
+      out.resolveTarget = a.resolveResource?.label;
+      out.resolveBytes = a.resolveBytes;
+    }
+    out.loadBytes = a.loadBytes;
+    out.storeBytes = a.storeBytes;
+    return out;
+  };
+  const { findings } = analyzeRenderGraph(graph, { tileBased: session.gpu?.tileBased === true });
   const result = {
-    passes: graph.nodes.map((n) => ({
-      ordinal: n.ordinal,
-      kind: n.kind,
-      label: n.label,
-      commandIndex: commandIndex(n.command) ?? n.commandIndex ?? null,
-      draws: n.draws,
-      gpuMs: round(n.durationMs),
-      reads: n.reads.map(use),
-      writes: n.writes.map(use),
-      dependsOn: [...new Set(n.inputs.map((e) => e.from.ordinal))],
-      unread: n.unread || undefined,
-    })),
+    frame: frameInfo(session),
+    gpu: gpuInfo(session),
+    canvas: canvas ?? undefined,
+    timing: timingNote(sessionTiming(session)),
+    passes: graph.nodes.map((n) => {
+      const target = n.kind === "render" ? nodeTarget(n) : null;
+      return {
+        ordinal: n.ordinal,
+        kind: n.kind,
+        label: n.label,
+        commandIndex: commandIndex(n.command) ?? n.commandIndex ?? null,
+        draws: n.draws,
+        gpuMs: round(n.durationMs),
+        target: target ?? undefined,
+        resolutionScale: target && canvas?.width > 0 ? round(target.width / canvas.width, 3) : undefined,
+        attachments: n.kind === "render" ? n.attachments.map(attachment) : undefined,
+        loadBytes: n.kind === "render" ? n.loadBytes : undefined,
+        storeBytes: n.kind === "render" ? n.storeBytes : undefined,
+        copyBytes: n.kind === "transfer" && n.copyBytes ? n.copyBytes : undefined,
+        reads: n.reads.map(use),
+        writes: n.writes.map(use),
+        dependsOn: [...new Set(n.inputs.map((e) => e.from.ordinal))],
+        unread: n.unread || undefined,
+      };
+    }),
+    bandwidth: bandwidthJson(session),
     criticalPath: graph.criticalPath.map((n) => n.ordinal),
     criticalPathMs: round(graph.criticalPathMs),
     externalInputs: graph.externalInputs.map((r) => r.label),
@@ -216,6 +430,8 @@ export function getRenderGraph(session, { includeResources = true } = {}) {
       confidence: f.confidence,
       message: f.message,
       passes: (f.nodes ?? (f.node ? [f.node] : [])).map((n) => n.ordinal),
+      bytes: f.bytes,
+      details: findingDetails(f),
     })),
     warnings: graph.warnings,
   };
@@ -235,8 +451,10 @@ export function getRenderGraph(session, { includeResources = true } = {}) {
 }
 
 /** The Frame Issues report: performance and correctness rules over the frame. */
-export function getFrameIssues(session, { severity, rule, limit = 100 } = {}) {
-  const { findings } = analyzeFrameIssues(session.commands, session.resolver, { graph: renderGraph(session) });
+export function getFrameIssues(session, { severity, rule, limit = 100, frame } = {}) {
+  session = frameSession(session, frame);
+  const { findings } = analyzeFrameIssues(session.commands, session.resolver,
+    { graph: renderGraph(session), tileBased: session.gpu?.tileBased === true });
   const order = ["high", "medium", "low", "info"];
   const minRank = severity ? order.indexOf(severity) : order.length;
   const filtered = findings.filter((f) =>
@@ -246,6 +464,9 @@ export function getFrameIssues(session, { severity, rule, limit = 100 } = {}) {
     counts[f.severity] = (counts[f.severity] ?? 0) + 1;
   }
   return {
+    frame: frameInfo(session),
+    gpu: gpuInfo(session),
+    timing: timingNote(sessionTiming(session)),
     total: findings.length,
     bySeverity: counts,
     rules: [...new Set(findings.map((f) => f.rule))],
@@ -257,6 +478,8 @@ export function getFrameIssues(session, { severity, rule, limit = 100 } = {}) {
         confidence: f.confidence,
         message: f.message,
         count: f.count,
+        bytes: f.bytes,
+        details: findingDetails(f),
         commandIndices: indices.slice(0, 20),
         moreCommands: indices.length > 20 ? indices.length - 20 : undefined,
       };
@@ -598,22 +821,61 @@ export async function measureShaderCost(session, device, { commandIndex: index, 
 // ---------------------------------------------------------------------------
 
 /** The GPU Bottlenecks report; fragment counts are measured when a device is given. */
-export async function getBottlenecks(session, device) {
-  const passes = collectPassStats(session.commands, { getObject: session.getObject, getTextureFromAttachment: session.getTextureFromAttachment });
+export async function getBottlenecks(session, device, { frame } = {}) {
+  session = frameSession(session, frame);
+  const passes = collectPassStats(session.commands, {
+    getObject: session.getObject,
+    getTextureFromAttachment: session.getTextureFromAttachment,
+    getBundleCommands: session.resolver.getBundleCommands,
+  });
   let notes = [];
   if (device) {
     notes = await measurePasses(passes, { device, database: session.database, getTextureFromAttachment: session.getTextureFromAttachment });
   } else {
     notes.push("Fragment counts need a GPU: run with a controlled browser (launch_browser) to measure rasterized and surviving fragments.");
   }
-  const result = analyzePasses(passes);
+  const root = session.root ?? session;
+  const multiFrame = !session.frameRange && (root.frames?.length ?? 1) > 1;
+  const result = analyzePasses(passes, {
+    tileBased: session.gpu?.tileBased === true,
+    // Passes of several frames together don't share one frame interval.
+    frameIntervalMs: multiFrame ? undefined : root.data?.frameStats?.avgFrameMs,
+  });
+  const timing = multiFrame ? sessionTiming(session) : result.timing;
+  const reliable = !timing || timing.reliable;
+  const hsr = (p) => {
+    const h = p.hsr;
+    if (!h || !h.draws || (!h.depthWrites && !h.lateDraws && !h.neverWritten.length)) {
+      return undefined;
+    }
+    return {
+      depthWrites: h.depthWrites,
+      draws: h.draws,
+      // Draws whose fragment shader can discard or write frag_depth, or whose
+      // pipeline uses alpha-to-coverage: hidden-surface removal can't skip them.
+      unskippableDraws: h.lateDraws,
+      unskippableDrawShare: round(h.lateShare, 3),
+      byFeature: h.byFeature,
+      unskippableFragmentShare: h.rasterized > 0 && h.rasterizedLate !== undefined ? round(h.rasterizedLate / h.rasterized, 3) : undefined,
+      opaqueAfterAlphaTest: h.opaqueAfterAlphaTest || undefined,
+      neverWrittenColorAttachments: h.neverWritten.length ? h.neverWritten.map((t) => t.index) : undefined,
+      detection: h.textFallback ? "text search (a shader did not parse)" : undefined,
+    };
+  };
   return {
+    frame: frameInfo(session),
+    gpu: gpuInfo(session),
+    timing: timingNote(timing),
+    rankedBy: reliable
+      ? (passes.some((p) => p.durationMs !== null) ? "GPU ms (share)" : "modeled workload (the capture has no pass timings)")
+      : "modeled workload (workloadShare): the per-pass timestamps are not reliable, so share is left out and nothing is flagged by GPU ms",
     passes: result.passes.map((p) => ({
       label: p.label,
       kind: p.kind,
       commandIndex: commandIndex(p.begin),
       gpuMs: round(p.durationMs),
       share: round(p.share, 3),
+      workloadShare: p.kind === "render" ? round(p.workloadShare, 3) : undefined,
       draws: p.kind === "render" ? p.draws : undefined,
       dispatches: p.kind === "compute" ? p.dispatches : undefined,
       primitives: p.kind === "render" ? p.primitives : undefined,
@@ -624,10 +886,12 @@ export async function getBottlenecks(session, device) {
       pixelsPerPrimitive: round(p.fragsPerPrimitive, 2),
       rejected: round(p.rejected, 3),
       target: p.kind === "render" ? `${p.width}x${p.height}${p.sampleCount > 1 ? ` ${p.sampleCount}x MSAA` : ""} ${p.targets.join(", ")}` : undefined,
+      hiddenSurfaceRemoval: p.kind === "render" ? hsr(p) : undefined,
       verdict: p.verdict || undefined,
     })),
     findings: result.issues.map((f) => ({
       severity: f.severity,
+      rule: f.rule,
       title: f.title,
       pass: f.pass.label,
       message: f.message,
@@ -888,7 +1152,7 @@ function runDebugShader(session, params, command, isDispatch, state, desc, bindG
     throw new Error("Indirect draws can't be debugged per fragment: their arguments are in a GPU buffer.");
   }
   const attachment = state.pass?.args?.[0]?.colorAttachments?.[0] ?? state.pass?.args?.[0]?.depthStencilAttachment;
-  const target = attachment ? session.getTextureFromAttachment(attachment) : null;
+  const target = attachment ? session.getRasterTexture(attachment) : null;
   if (!target) {
     throw new Error("The draw's render target is not in the capture.");
   }
@@ -950,10 +1214,22 @@ function captureProfile(session) {
     }
   }
   const graph = renderGraph(session);
-  const passes = graph.nodes.map((n) => ({ kind: n.kind, label: n.label, draws: n.draws, gpuMs: n.durationMs }));
+  const passes = graph.nodes.map((n) => ({
+    kind: n.kind,
+    label: n.label,
+    draws: n.draws,
+    gpuMs: n.durationMs,
+    loadBytes: n.loadBytes ?? 0,
+    storeBytes: n.storeBytes ?? 0,
+    copyBytes: n.copyBytes ?? 0,
+  }));
   const gpuMs = passes.reduce((s, p) => s + (p.gpuMs ?? 0), 0);
-  const issues = analyzeFrameIssues(session.commands, session.resolver, { graph }).findings;
-  return { methods, objects, shaders, passes, gpuMs, timed: passes.some((p) => p.gpuMs !== null), issues };
+  const issues = analyzeFrameIssues(session.commands, session.resolver, { graph, tileBased: session.gpu?.tileBased === true }).findings;
+  return {
+    methods, objects, shaders, passes, gpuMs, timed: passes.some((p) => p.gpuMs !== null), issues,
+    bandwidth: bandwidth(session),
+    timing: sessionTiming(session),
+  };
 }
 
 function diffCounts(a, b) {
@@ -987,6 +1263,17 @@ export function compareCaptures(sessionA, sessionB) {
     if (pa && pb && pa.draws !== pb.draws) {
       row.draws = { a: pa.draws, b: pb.draws };
     }
+    // Bandwidth: what the pass loads and stores (and a copy moves), modeled.
+    const bytesOf = (p) => (p ? p.loadBytes + p.storeBytes + 2 * p.copyBytes : 0);
+    if (bytesOf(pa) !== bytesOf(pb)) {
+      row.bandwidthBytes = { a: bytesOf(pa), b: bytesOf(pb), delta: bytesOf(pb) - bytesOf(pa) };
+      if ((pa?.loadBytes ?? 0) !== (pb?.loadBytes ?? 0)) {
+        row.loadBytes = { a: pa?.loadBytes ?? 0, b: pb?.loadBytes ?? 0 };
+      }
+      if ((pa?.storeBytes ?? 0) !== (pb?.storeBytes ?? 0)) {
+        row.storeBytes = { a: pa?.storeBytes ?? 0, b: pb?.storeBytes ?? 0 };
+      }
+    }
     if (pa?.gpuMs !== null && pb?.gpuMs !== null && pa && pb) {
       const delta = pb.gpuMs - pa.gpuMs;
       if (Math.abs(delta) >= 0.01) {
@@ -997,7 +1284,14 @@ export function compareCaptures(sessionA, sessionB) {
       passes.push(row);
     }
   }
-  passes.sort((x, y) => Math.abs(y.gpuMs?.delta ?? 0) - Math.abs(x.gpuMs?.delta ?? 0));
+  // Largest change first: by GPU time when both captures have timings that can
+  // be ranked, else by modeled bandwidth.
+  const timingOk = a.timed && b.timed && (a.timing?.reliable ?? true) && (b.timing?.reliable ?? true);
+  passes.sort((x, y) => (timingOk ? Math.abs(y.gpuMs?.delta ?? 0) - Math.abs(x.gpuMs?.delta ?? 0) : 0) ||
+    Math.abs(y.bandwidthBytes?.delta ?? 0) - Math.abs(x.bandwidthBytes?.delta ?? 0));
+  const delta = (key, pick = (v) => v[key]) => ({ a: pick(a.bandwidth), b: pick(b.bandwidth), delta: pick(b.bandwidth) - pick(a.bandwidth) });
+  const fse = (v) => v.fullScreenEquivalents?.total ?? 0;
+  const timingNotes = [a, b].map((c, i) => (c.timing && !c.timing.reliable ? `capture ${i === 0 ? "A" : "B"}: ${c.timing.reason}` : null)).filter(Boolean);
   const shaderChanges = [];
   for (const name of new Set([...a.shaders.keys(), ...b.shaders.keys()])) {
     const ca = a.shaders.get(name);
@@ -1018,7 +1312,18 @@ export function compareCaptures(sessionA, sessionB) {
     return out;
   };
   return {
+    gpu: { a: gpuInfo(sessionA), b: gpuInfo(sessionB) },
     gpuMs: a.timed && b.timed ? { a: round(a.gpuMs), b: round(b.gpuMs), delta: round(b.gpuMs - a.gpuMs) } : "not compared: both captures need pass timings (profilePasses)",
+    timing: timingNotes.length ? { reliable: false, reason: timingNotes.join(" | ") } : undefined,
+    bandwidth: {
+      loadBytes: delta("loadBytes"),
+      storeBytes: delta("storeBytes"),
+      copyBytes: delta("copyBytes"),
+      totalBytes: delta("totalBytes"),
+      fullScreenEquivalents: { a: fse(a.bandwidth), b: fse(b.bandwidth), delta: round(fse(b.bandwidth) - fse(a.bandwidth), 2) },
+      fullScreenPasses: { a: a.bandwidth.fullScreenPasses.count, b: b.bandwidth.fullScreenPasses.count },
+      reference: { a: a.bandwidth.reference, b: b.bandwidth.reference },
+    },
     passCount: { a: a.passes.length, b: b.passes.length },
     passChanges: passes.slice(0, 50),
     commandChanges: diffCounts(a.methods, b.methods),

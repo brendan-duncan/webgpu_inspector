@@ -288,8 +288,10 @@ function _serializeCommand(command, index, database, collector) {
  * @param {ObjectDatabase} database
  * @param {CaptureStatistics} statistics
  * @param {string} toolVersion
+ * @param {Array<{frame:number, commandStart:number, commandCount:number}>} [frames] -
+ *   where each captured frame starts in `commands`, for a multi-frame capture
  */
-export function buildCaptureStream(frame, commands, database, statistics, toolVersion) {
+export function buildCaptureStream(frame, commands, database, statistics, toolVersion, frames) {
   const collector = new PayloadCollector();
   const stats = {};
   if (statistics) {
@@ -338,6 +340,11 @@ export function buildCaptureStream(frame, commands, database, statistics, toolVe
     commands: cmdRecords,
     payloadCount: collector.payloads.length
   };
+  // Optional, so files without it (and readers that don't know it) still work:
+  // one entry per captured frame, in command order.
+  if (Array.isArray(frames) && frames.length) {
+    metadata.frames = frames.map((f) => ({ frame: f.frame, commandStart: f.commandStart, commandCount: f.commandCount }));
+  }
 
   return { metadata, payloads: collector.payloads };
 }
@@ -346,9 +353,9 @@ export function buildCaptureStream(frame, commands, database, statistics, toolVe
  * Serialize a capture to NDJSON text (metadata line + one payload line each).
  * Used for the in-panel "reopen in a new tab" round-trip.
  */
-export function captureToText(frame, commands, database, statistics, toolVersion) {
+export function captureToText(frame, commands, database, statistics, toolVersion, frames) {
   return captureStreamToLines(
-    buildCaptureStream(frame, commands, database, statistics, toolVersion)
+    buildCaptureStream(frame, commands, database, statistics, toolVersion, frames)
   ).join("");
 }
 
@@ -361,9 +368,9 @@ export function captureToText(frame, commands, database, statistics, toolVersion
  * inside a DevTools extension panel) and the payload-omission budget the old
  * NDJSON save needed.
  */
-export async function downloadCapture(frame, commands, database, statistics, toolVersion) {
+export async function downloadCapture(frame, commands, database, statistics, toolVersion, frames) {
   console.log("[webgpu-inspector] Save: building capture stream...");
-  const stream = buildCaptureStream(frame, commands, database, statistics, toolVersion);
+  const stream = buildCaptureStream(frame, commands, database, statistics, toolVersion, frames);
   const { parts, byteLength } = encodeCaptureBinaryParts(stream);
   console.log(`[webgpu-inspector] Save: ${Object.keys(stream.metadata.objects).length} objects, ` +
     `${stream.metadata.commands.length} commands, ${stream.payloads.length} payloads, ` +
