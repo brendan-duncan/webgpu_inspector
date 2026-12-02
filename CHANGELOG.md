@@ -15,6 +15,7 @@
 * Fixed the plugin's get_render_graph reporting an attachment ended with storeOp "discard" as overwrittenBeforeRead. It is now reported as dropped, and overwrittenBeforeRead marks a result a later pass replaced unread.
 * Fixed the plugin's analyze_performance leaving the depth-stencil attachment out of a pass's bytes per pixel, and listing passes in recorded order rather than the order the GPU runs them.
 * Fixed captures loaded from a file losing the order command buffers were submitted in, so the render graph showed their passes in recorded order.
+* Fixed the status display's frame-time graph being stretched over the whole page on pages whose styles size every canvas, such as Unity's web player. The status display is no longer affected by the page's styles.
 
 ## v1.9.0
 

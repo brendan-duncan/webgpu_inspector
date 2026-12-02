@@ -857,9 +857,22 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
       this._statusElementsCreated = true;
 
+      // The display lives in a shadow root so the page's stylesheets can't restyle it: a
+      // page rule such as `canvas { width: 100vw !important; height: 100vh !important }`
+      // (Unity's web player has one) would otherwise stretch the sparkline over the page.
+      // Shadow content is also hidden from the page's querySelector("canvas"). The host is
+      // still in the page's tree, so its placement is pinned with inline !important, which
+      // outranks the page's !important rules.
+      const statusHost = _document.createElement("div");
+      statusHost.style.cssText = "position: absolute !important; top: 0px !important; left: 0px !important; z-index: 1000000 !important; display: block !important; width: auto !important; height: auto !important; margin: 0px !important; padding: 0px !important; border: none !important; background: none !important; transform: none !important;";
+      _document.body.appendChild(statusHost);
+      const statusRoot = statusHost.attachShadow ? statusHost.attachShadow({ mode: "open" }) : statusHost;
+
       const statusContainer = _document.createElement("div");
-      statusContainer.style = "position: absolute; top: 0px; left: 0px; z-index: 1000000; margin-left: 10px; margin-top: 5px; padding-left: 5px; padding-right: 10px; background-color: rgba(0, 0, 1, 0.75); border-radius: 5px; box-shadow: 3px 3px 5px rgba(0, 0, 0, 0.5); color: #fff; font-size: 12pt; font-family: system-ui, -apple-system, \"Segoe UI\", sans-serif;";
-      _document.body.appendChild(statusContainer);
+      // `all: initial` stops inherited page styles (font, line-height, letter-spacing...)
+      // from reaching into the shadow root.
+      statusContainer.style = "all: initial; display: block; position: relative; margin-left: 10px; margin-top: 5px; padding-left: 5px; padding-right: 10px; background-color: rgba(0, 0, 1, 0.75); border-radius: 5px; box-shadow: 3px 3px 5px rgba(0, 0, 0, 0.5); color: #fff; font-size: 12pt; font-family: system-ui, -apple-system, \"Segoe UI\", sans-serif; cursor: default;";
+      statusRoot.appendChild(statusContainer);
 
       this._inspectingStatus = _document.createElement("div");
       this._inspectingStatus.title = "WebGPU Inspector Running";
