@@ -49,6 +49,8 @@ class WebSocketServer extends EventEmitter {
    *     fragments
    * @param {Number} [options.maxPayload=104857600] The maximum allowed message
    *     size
+   * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+   *     pending automatic pongs
    * @param {Boolean} [options.noServer=false] Enable no server mode
    * @param {String} [options.path] Accept only connections matching this path
    * @param {(Boolean|Object)} [options.perMessageDeflate=false] Enable/disable
@@ -72,6 +74,7 @@ class WebSocketServer extends EventEmitter {
       maxBufferedChunks: 256 * 1024,
       maxFragments: 16 * 1024,
       maxPayload: 100 * 1024 * 1024,
+      maxPendingAutoPongs: 60,
       skipUTF8Validation: false,
       perMessageDeflate: false,
       handleProtocols: null,
@@ -246,7 +249,7 @@ class WebSocketServer extends EventEmitter {
 
     const key = req.headers['sec-websocket-key'];
     const upgrade = req.headers.upgrade;
-    const version = +req.headers['sec-websocket-version'];
+    const version = req.headers['sec-websocket-version'];
 
     if (req.method !== 'GET') {
       const message = 'Invalid HTTP method';
@@ -266,7 +269,7 @@ class WebSocketServer extends EventEmitter {
       return;
     }
 
-    if (version !== 13 && version !== 8) {
+    if (version !== '13' && version !== '8') {
       const message = 'Missing or invalid Sec-WebSocket-Version header';
       abortHandshakeOrEmitwsClientError(this, req, socket, 400, message, {
         'Sec-WebSocket-Version': '13, 8'
@@ -326,7 +329,7 @@ class WebSocketServer extends EventEmitter {
     if (this.options.verifyClient) {
       const info = {
         origin:
-          req.headers[`${version === 8 ? 'sec-websocket-origin' : 'origin'}`],
+          req.headers[`${version === '8' ? 'sec-websocket-origin' : 'origin'}`],
         secure: !!(req.socket.authorized || req.socket.encrypted),
         req
       };

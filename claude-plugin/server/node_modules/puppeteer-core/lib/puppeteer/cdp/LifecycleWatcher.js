@@ -47,12 +47,6 @@ export class LifecycleWatcher {
             assert(protocolEvent, 'Unknown value for options.waitUntil: ' + value);
             return protocolEvent;
         });
-        signal?.addEventListener('abort', () => {
-            if (signal.reason instanceof Error) {
-                signal.reason.cause = this.#error;
-            }
-            this.#terminationDeferred.reject(signal.reason);
-        });
         this.#frame = frame;
         this.#timeout = timeout;
         const frameManagerEmitter = this.#subscriptions.use(new EventEmitter(frame._frameManager));
@@ -63,6 +57,10 @@ export class LifecycleWatcher {
         frameEmitter.on(FrameEvent.FrameSwapped, this.#frameSwapped.bind(this));
         frameEmitter.on(FrameEvent.FrameSwappedByActivation, this.#frameSwapped.bind(this));
         frameEmitter.on(FrameEvent.FrameDetached, this.#onFrameDetached.bind(this));
+        const pageEmitter = this.#subscriptions.use(new EventEmitter(frame.page()));
+        pageEmitter.once("error" /* PageEvent.Error */, error => {
+            this.#terminationDeferred.resolve(error);
+        });
         const networkManagerEmitter = this.#subscriptions.use(new EventEmitter(networkManager));
         networkManagerEmitter.on(NetworkManagerEvent.Request, this.#onRequest.bind(this));
         networkManagerEmitter.on(NetworkManagerEvent.Response, this.#onResponse.bind(this));
@@ -71,6 +69,23 @@ export class LifecycleWatcher {
             timeout: this.#timeout,
             message: `Navigation timeout of ${this.#timeout} ms exceeded`,
         });
+        if (signal) {
+            const onAbort = () => {
+                if (signal.reason instanceof Error) {
+                    signal.reason.cause = this.#error;
+                }
+                this.#terminationDeferred.reject(signal.reason);
+            };
+            if (signal.aborted) {
+                onAbort();
+            }
+            else {
+                signal.addEventListener('abort', onAbort, { once: true });
+                this.#subscriptions.defer(() => {
+                    signal.removeEventListener('abort', onAbort);
+                });
+            }
+        }
         this.#checkLifecycleComplete();
     }
     #onRequest(request) {
