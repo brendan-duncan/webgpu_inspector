@@ -9,7 +9,7 @@
 
 import { test, before, mock } from "node:test";
 import assert from "node:assert/strict";
-import { PanelActions } from "../../src/utils/actions.js";
+import { Actions, PanelActions } from "../../src/utils/actions.js";
 
 let onConnect = null;
 
@@ -92,5 +92,24 @@ test("the no-panel notice is skipped if a panel arrives within the grace period"
     assert.deepEqual(connectionStates(page), [true]);
   } finally {
     mock.timers.reset();
+  }
+});
+
+test("controls reach idle frames without a page port, with no duplicate port delivery", () => {
+  const tab = 108;
+  const sent = [];
+  chrome.tabs = { sendMessage(id, message, callback) { sent.push([id, message.action]); callback(); } };
+  try {
+    const panel = fakePort("webgpu-inspector-panel", tab);
+    panel.receive({ action: Actions.PanelReady, tabId: tab });
+    panel.receive({ action: PanelActions.InitializeInspector, tabId: tab });
+    const page = fakePort("webgpu-inspector-page", tab);
+    panel.receive({ action: PanelActions.Capture, tabId: tab });
+    assert.deepEqual(sent, [[tab, PanelActions.InitializeInspector], [tab, PanelActions.Capture]]);
+    assert.equal(page.sent.some(m => m.action === PanelActions.Capture), false);
+    panel.disconnect();
+    page.disconnect();
+  } finally {
+    delete chrome.tabs;
   }
 });

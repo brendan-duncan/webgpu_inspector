@@ -1,10 +1,11 @@
 export const Actions = {
-  CaptureBufferData: "webgpu_inspect_capture_buffer_data",
+  CaptureReadFailed: "webgpu_inspect_capture_read_failed",
   CaptureBuffers: "webgpu_inspect_capture_buffers",
   DeleteObjects: "webgpu_inspect_delete_objects",
   ValidationError: "webgpu_inspect_validation_error",
   MemoryLeakWarning: "webgpu_inspect_memory_leak_warning",
   DeltaTime: "webgpu_inspect_delta_time",
+  CaptureStarted: "webgpu_inspect_capture_started",
   CaptureFrameResults: "webgpu_inspect_capture_frame_results",
   CaptureFrameCommands: "webgpu_inspect_capture_frame_commands",
   ObjectSetLabel: "webgpu_inspect_object_set_label",
@@ -37,6 +38,7 @@ export const Actions = {
   MessageBatch: "webgpu_inspect_message_batch",
 
   Recording: "webgpu_record_recording",
+  RecordingBinary: "webgpu_record_binary",
   RecordingCommand: "webgpu_record_command",
   RecordingDataCount: "webgpu_record_data_count",
   RecordingData: "webgpu_record_data",

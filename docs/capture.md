@@ -70,7 +70,15 @@ For pages that do not use requestAnimationFrame, the Frames value does not do an
 
 ### Capture Settings
 
-The capture settings below (**Max Buffer Size**, **Max Texture Size**, **Stacktraces**, **Profile Passes**, and **Capture on hitch** for [Timing Capture](#timing-capture)) are in the **☰** menu at the left of the Capture bar, under **Capture Settings**. The bar keeps only the controls used on every capture: Capture, the capture mode and frame count, [Pause and Step](#pause-and-step), and Timing Capture.
+Open **☰** at the left of the Capture bar and choose **Capture Settings**. The bar keeps only the controls used on every capture: Capture, the capture mode and frame count, [Pause and Step](#pause-and-step), and Timing Capture.
+
+#### Readback budget and pass filter
+
+The panel allows up to **256 MB** of buffer and texture readbacks per context across the requested frames. Set **Readback budget** to **0** for unlimited readbacks. The budget includes padded texture rows and counts identical buffer ranges once per pass. Commands, timestamps, preview resources and transfer overhead can use additional memory. The status line reports skipped or incomplete reads.
+
+Enter a regular expression in **Pass label regex** to limit readbacks to matching render and compute passes. For example, `^Shadow` selects labels beginning with Shadow. Clear the field to include every pass. The command list includes all passes either way. Replaying a pass with missing inputs may produce incomplete output.
+
+Each responding page, iframe or worker opens a separate capture tab. Close a tab to release its captured resources.
 
 #### Max Buffer Size
 

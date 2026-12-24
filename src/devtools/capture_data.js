@@ -1,5 +1,6 @@
 
 import { decodeBase64 } from "../utils/base64.js";
+import { Texture } from "./gpu_objects/texture.js";
 import { Signal } from "../utils/signal.js";
 import { applyBufferPool } from "../utils/local_capture.js";
 
@@ -96,8 +97,30 @@ export class CaptureData {
   /**
    * @param {ObjectDatabase} objectDatabase 
    */
-  constructor(objectDatabase) {
+  constructor(objectDatabase, captureId) {
+    this.captureId = captureId;
     this.database = objectDatabase;
+    this.skippedReadbacks = 0;
+    if (captureId) {
+      // Commands, pools and mutable image bytes belong to this capture. Share
+      // live object metadata but never cache a tab's texture on a shared view.
+      const textures = new Map();
+      const scoped = Object.create(objectDatabase);
+      scoped.captureId = captureId;
+      scoped.captureTextures = textures;
+      scoped.retainedObjects = new Map();
+      scoped.getObject = id => {
+        if (textures.has(id)) return textures.get(id);
+        const object = scoped.retainedObjects.get(id) ?? objectDatabase.getObject(id);
+        if (!(object instanceof Texture)) return object;
+        const snapshot = new Texture(id, { ...object.descriptor }, object.stacktrace);
+        snapshot.label = object.label;
+        textures.set(id, snapshot);
+        return snapshot;
+      };
+      scoped.getTextureFromView = view => scoped.getObject(view?.texture ?? view?.__texture?.id);
+      this.database = scoped;
+    }
 
     this.frameIndex = 0;
     this.commands = [];
@@ -154,10 +177,10 @@ export class CaptureData {
     this._loadingImages += message.count ?? 0;
     const textures = message.textures;
     if (textures) {
-      for (const textureId of textures) {
-        const texture = this._getObject(textureId);
+      for (let i = 0; i < textures.length; i++) {
+        const texture = this._getObject(textures[i]);
         if (texture) {
-          texture.imageDataPending[0] = true;
+          texture.imageDataPending[message.mipLevels?.[i] ?? message.mipLevel ?? 0] = true;
         }
       }
     }
@@ -182,10 +205,11 @@ export class CaptureData {
    * @param {CaptureFrameResultsMessage} message 
    */
   captureFrameResults(message) {
+    this.skippedReadbacks += message.skippedReadbacks ?? 0;
     const frame = message.frame;
     const count = message.count;
     const batches = message.batches;
-    this.commands.length = count;
+    this.commands = new Array(count);
     this.frameIndex = frame;
     // Where each captured frame starts in the command list (a multi-frame
     // capture arrives as one list); see buildCaptureStream's `frames`.
@@ -206,6 +230,10 @@ export class CaptureData {
     this.timestampData = null;
     // Keep timings that arrived early for this capture; older ones can't match it.
     this._pendingTimestamps = this._pendingTimestamps.filter((t) => t.serial === message.serial);
+    if (batches === 0) {
+      this._commandsReady = true;
+      this.onCaptureFrameResults.emit(frame, this.commands);
+    }
   }
 
   /**
@@ -314,7 +342,7 @@ export class CaptureData {
     const pool = pending.bytes ?? new Uint8Array(0);
     // Every record counted toward _loadingBuffers (CaptureBuffers.count), loaded or not.
     this._loadingBuffers -= Math.floor(ranges.length / 5);
-    applyBufferPool(pool, ranges, (commandId, entryIndex, bytes) => {
+    applyBufferPool(pool, ranges, (commandId, entryIndex, bytes, originalSize) => {
       let command = this.commands[commandId];
       if (!command) {
         command = this._pendingCommandBufferData.get(commandId);
@@ -326,6 +354,10 @@ export class CaptureData {
       command.bufferData ??= [];
       command.dataPending ??= [];
       command.isBufferDataLoaded ??= [];
+      if (originalSize) {
+        command.bufferOriginalSize ??= [];
+        command.bufferOriginalSize[entryIndex] = originalSize;
+      }
       command.bufferData[entryIndex] = bytes;
       command.dataPending[entryIndex] = false;
       command.isBufferDataLoaded[entryIndex] = true;
@@ -352,7 +384,31 @@ export class CaptureData {
         text += `Data Chunks: ${this._loadedDataChunks} `;
       }
     }
+    if (this.skippedReadbacks) text += "Skipped or incomplete reads: " + this.skippedReadbacks;
     return text;
+  }
+
+  readFailed({ id, mipLevel, count, chunkCount }) {
+    this._loadedDataChunks -= chunkCount;
+    this.skippedReadbacks += count || (chunkCount === 0 ? 1 : 0);
+    if (id === undefined) {
+      this._loadingBuffers -= count;
+    } else {
+      this._loadingImages -= count;
+      const texture = this._getObject(id);
+      if (texture) texture.imageDataPending[mipLevel ?? 0] = false;
+    }
+    this.onUpdateCaptureStatus.emit();
+  }
+
+  dispose() {
+    for (const texture of this.database?.captureTextures?.values() ?? []) {
+      texture.gpuTexture?.removeReference();
+      texture.passGpuTextures?.forEach(ref => ref.removeReference());
+    }
+    this.database?.captureTextures?.clear();
+    this._pendingPools.clear();
+    this._pendingCommandBufferData.clear();
   }
 
   /**

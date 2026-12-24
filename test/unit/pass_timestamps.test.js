@@ -433,12 +433,18 @@ test("pass timestamps: passes on another device are left alone", async () => {
     assert.equal(inspector._pendingMapCount, 0);
 });
 
-test("pass timestamps: saving waits for a submit before its timestamp map starts", async () => {
+test("pass timestamps: saving waits for mapping without waiting for unrelated queue work", async () => {
     const capture = makeCapture();
     const { inspector, device } = capture;
     let finish;
-    const submitted = new Promise((resolve) => { finish = resolve; });
-    device.queue.onSubmittedWorkDone = () => submitted;
+    const mapped = new Promise((resolve) => { finish = resolve; });
+    const createBuffer = device.createBuffer;
+    device.createBuffer = desc => {
+        const buffer = createBuffer(desc);
+        if (desc.usage & GPUBufferUsage.MAP_READ) buffer.mapAsync = () => mapped;
+        return buffer;
+    };
+    device.queue.onSubmittedWorkDone = () => assert.fail("unexpected queue-wide wait");
     const encoder = device.createCommandEncoder();
     capture.pass(encoder, "beginComputePass", {}, ms(1), ms(3));
     const args = [[capture.finish(encoder)]];
@@ -485,4 +491,92 @@ test("pass timestamps: a failed submit or map releases the pending count", async
     } finally {
         console.error = errors;
     }
+});
+
+test("capture pools belong to the submitted command buffer, including failed maps", async t => {
+    const capture = makeCapture();
+    const { inspector, device, finish } = capture;
+    const destroyed = [];
+    const sent = [];
+    t.mock.method(console, "warn", () => {});
+    Object.assign(inspector, {
+        _mappedBufferCount: 0, _mappedTextureBufferCount: 0, _panelConnected: true,
+        _updateStatusMessage() {},
+        _postMessage(message) { sent.push(message); },
+        _sendBufferPool(bytes, ranges, done) { done(); }
+    });
+    function encode(id, fail) {
+        const encoder = device.createCommandEncoder();
+        const work = inspector._captureWork(encoder);
+        work.captureId = id;
+        const tempBuffer = {
+            size: 4,
+            async mapAsync() { if (fail) throw Error("map failed"); },
+            getMappedRange() { return new ArrayBuffer(4); },
+            destroy() { destroyed.push(id); }
+        };
+        work.buffers.push({ tempBuffer, ranges: [0, 0, 0, 4, 0] });
+        return finish(encoder);
+    }
+    const a = encode("a", true);
+    const b = encode("b", false);
+    encode("abandoned", false);
+    await capture.submit(device.createCommandEncoder());
+    assert.deepEqual(destroyed, []);
+    await capture.submit(b);
+    assert.deepEqual(destroyed, ["b"]);
+    await capture.submit(a);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(destroyed, ["b", "a"]);
+    const failure = sent.find(m => m.action === Actions.CaptureReadFailed);
+    assert.equal(failure.captureId, "a");
+    assert.equal(failure.chunkCount, 1);
+    assert.equal(inspector._pendingMapCount, 0);
+    assert.equal(inspector._mappedBufferCount, 0);
+});
+
+test("sampled texture deduplication cannot depend on a different, unsubmitted encoder", () => {
+    const { inspector } = makeCapture();
+    const texture = {};
+    const a = {}, b = {};
+    const copied = [];
+    inspector._captureTextureWrites = new WeakMap();
+    inspector._captureTextureBuffer = (device, encoder) => copied.push(encoder);
+    inspector._markTextureCaptured(texture, 0, a);
+    inspector._captureSampledTexture(null, a, texture, 0);
+    inspector._captureSampledTexture(null, b, texture, 0);
+    assert.equal(copied.length, 1);
+    assert.equal(copied[0], b);
+});
+
+test("pending readbacks never defer the application's device destruction", () => {
+    const { inspector, device } = makeCapture();
+    inspector._device = new WeakRef(device);
+    inspector._pendingMapCount = 1;
+    assert.ok(!inspector._preMethodCall(device, "destroy", []));
+    let destroyed = false;
+    const next = { destroy() { destroyed = true; } };
+    inspector._device = new WeakRef(next);
+    inspector._pendingMapFinished();
+    assert.equal(destroyed, false);
+});
+
+test("the capture budget charges a shared range once and excludes filtered passes", () => {
+    const { inspector } = makeCapture();
+    Object.assign(inspector, {
+        _captureScope: { passLabelRegex: /^Light/ },
+        _remainingCaptureBytes: 8, _skippedReadbacks: 0,
+        _captureMaxBufferSize: -1, _captureBuffersCount: 0
+    });
+    const buffer = { size: 16, usage: GPUBufferUsage.COPY_SRC };
+    const pass = { __passLabel: "Lighting" };
+    inspector._queueCaptureBuffer({ __passLabel: "Shadow" }, 0, 0, buffer, 0, 8);
+    assert.equal(inspector._remainingCaptureBytes, 8);
+    inspector._queueCaptureBuffer(pass, 1, 0, buffer, 0, 8);
+    inspector._queueCaptureBuffer(pass, 2, 0, buffer, 0, 8);
+    assert.equal(inspector._remainingCaptureBytes, 0);
+    assert.equal(inspector._skippedReadbacks, 0);
+    inspector._queueCaptureBuffer(pass, 3, 0, buffer, 8, 8);
+    assert.equal(inspector._skippedReadbacks, 1);
+    assert.equal(pass.__captureBuffers.length, 1);
 });

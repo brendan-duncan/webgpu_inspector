@@ -66,6 +66,13 @@ export class InspectorWindow extends Window {
     const self = this;
     this.port.addListener((message) => {
       switch (message.action) {
+        case Actions.CaptureReadFailed: {
+          if (!message.captureId && message.id !== undefined) {
+            const texture = self.database.getObject(message.id);
+            if (texture) texture.imageDataPending[message.mipLevel ?? 0] = false;
+          }
+          break;
+        }
         case Actions.CaptureTextureData: {
           const id = message.id;
           const passId = message.passId;
@@ -75,7 +82,9 @@ export class InspectorWindow extends Window {
           const index = message.index;
           const count = message.count;
           const chunk = message.chunk;
-          self._captureTextureData(id, passId, mipLevel, offset, size, index, count, chunk);
+          const data = self._capturePanel.captureStream(message.captureId);
+          if (message.captureId && !data) return;
+          self._captureTextureData(id, passId, mipLevel, offset, size, index, count, chunk, data);
           break;
         }
       }
@@ -149,9 +158,11 @@ export class InspectorWindow extends Window {
     this._inspectPanel.inspectObject(object);
   }
 
-  _captureTextureData(id, passId, mipLevel, offset, size, index, count, chunk) {
-    const object = this.database.getObject(id);
-    if (!object || !(object instanceof Texture)) {
+  _captureTextureData(id, passId, mipLevel, offset, size, index, count, chunk, capture) {
+    const object = (capture?.database ?? this.database).getObject(id);
+    if (!(object instanceof Texture)) {
+      // The live resource may have been deleted before its payload arrived.
+      capture?.readFailed({ id, mipLevel, count: index === count - 1 ? 1 : 0, chunkCount: 1 });
       return;
     }
 
@@ -162,7 +173,7 @@ export class InspectorWindow extends Window {
       console.error("Error decoding texture chunk:", e);
       return;
     }
-    this.onTextureDataChunkLoaded.emit(id, passId, mipLevel, offset, size, index, count, chunk);
+    this.onTextureDataChunkLoaded.emit(id, passId, mipLevel, offset, size, index, count, chunk, capture);
 
     let bytes = null;
     if (count === 1 && offset === 0 && data.length === size) {
@@ -204,7 +215,7 @@ export class InspectorWindow extends Window {
       object.passImageData ??= new Map();
       object.passImageData.set(passId, { mipLevel, bytes });
     }
-    this._createTexture(object, passId, mipLevel);
+    this._createTexture(object, passId, mipLevel, capture);
   }
 
   /**
@@ -231,9 +242,12 @@ export class InspectorWindow extends Window {
   }
 
   _writeCaptureGpuTexture(texture, gpuTextureRef, data, mipLevel) {
-    const bytesPerRow = (texture.bytesPerRow) >> mipLevel;
-    const rowsPerImage = (texture.height) >> mipLevel;
+    const bytesPerRow = texture.getBytesPerRow(mipLevel);
     const size = texture.getMipSize(mipLevel);
+    const { blockWidth, blockHeight } = TextureFormatInfo[texture.format];
+    const rowsPerImage = Math.ceil(size[1] / blockHeight);
+    size[0] = Math.ceil(size[0] / blockWidth) * blockWidth;
+    size[1] = rowsPerImage * blockHeight;
     this.device.queue.writeTexture(
       {
         texture: gpuTextureRef.object,
@@ -270,8 +284,9 @@ export class InspectorWindow extends Window {
     return ref;
   }
 
-  _createTexture(texture, passId, mipLevel) {
+  _createTexture(texture, passId, mipLevel, capture) {
     if (!this.device) {
+      capture?.captureTextureLoaded();
       return;
     }
 
@@ -284,7 +299,7 @@ export class InspectorWindow extends Window {
       this.createPassTexture(texture, passId);
     }
 
-    this.onTextureLoaded.emit(texture, passId);
+    this.onTextureLoaded.emit(texture, passId, capture);
   }
 }
 

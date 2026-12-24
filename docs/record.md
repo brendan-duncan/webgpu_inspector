@@ -45,8 +45,9 @@ The **Format** dropdown selects what the recording is exported as:
   are loaded back into the Record panel (see **Load Binary** below) or played with `webgpu_player.js`.
 - **Both**: Export both the HTML and binary files.
 
-When recording HTML (or Both), the commands are also streamed into the panel for live playback. A
-Binary-only recording is not streamed to the panel; load the saved `.wgpu` file to view it.
+HTML and Both also load the recording into the panel for live playback. Binary with Download
+enabled sends the file directly to disk. With Download disabled, every format loads into the
+panel so you can preview, edit and save it.
 
 ## Options
 

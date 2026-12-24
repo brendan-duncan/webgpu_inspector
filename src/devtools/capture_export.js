@@ -208,6 +208,8 @@ function _collectObjects(database) {
       }
     });
   };
+  add(database.captureTextures);
+  add(database.retainedObjects);
   add(database.allObjects);
   add(database.capturedObjects);
   return seen;
@@ -255,7 +257,7 @@ function _serializeCommand(command, index, database, collector) {
       }
       entries.push({
         entryIndex: i,
-        byteLength: bytes.length,
+        byteLength: command.bufferOriginalSize?.[i] || bytes.length,
         ...collector.add("Uint8Array", bytes.length, bytes)
       });
     }

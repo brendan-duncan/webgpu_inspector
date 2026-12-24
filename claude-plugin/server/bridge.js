@@ -383,6 +383,9 @@ export class Bridge {
       this._pending.set(requestId, { resolve, reject, timer, pageId: page.pageId });
 
       const message = { type: "capture", requestId, frames };
+      if (typeof opts.maxCaptureSize === "number") {
+        message.maxCaptureSize = opts.maxCaptureSize;
+      }
       if (typeof opts.maxBufferSize === "number") {
         message.maxBufferSize = opts.maxBufferSize;
       }

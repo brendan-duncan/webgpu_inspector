@@ -47,6 +47,8 @@ The numbers update a few times a second, so they're readable and add almost noth
 
 ### Inspecting Web Workers
 
+Closing the panel suspends most page instrumentation and hides the overlay. Active captures, live shader replacements and manual capture sessions keep the hooks they need. After reconnecting, use **Start** to reload and inspect objects created while the panel was closed.
+
 The **Inspect Workers** checkbox next to the **Start** button controls whether the inspector also instruments WebGPU calls made inside **Web Workers** the page creates.
 
 It is **on by default**, so worker-side WebGPU objects and frames show up in the panel without any extra steps. Injecting into workers requires the inspector to wrap the worker's `Worker` constructor and rewrite worker URLs, which can interfere with some applications — if a page misbehaves only while being inspected, turn this off and press **Start** again. When disabled, the page's `Worker` constructor is left completely untouched.
@@ -192,16 +194,18 @@ The tab refreshes every two seconds while it is visible; **Refresh** updates it 
 ## Validation Errors
 ###### [Back to top](#inspect)
 
-The inspector listens for WebGPU validation errors and collects them in a **Validation Errors**
+By default, the inspector listens for uncaptured WebGPU validation errors and collects them in a **Validation Errors**
 category at the bottom of the GPU Objects list. Selecting an error shows its message (and stacktrace
 when available) along with a button that jumps to the GPU object that caused it. The object that an
 error refers to is highlighted in red in the object lists.
 
-The inspector also reports some common mistakes as validation errors:
+The application keeps errors caught by its own error scopes. For more precise attribution, set `webgpuInspector.validationErrorScopes = true` in the page console for shader modules and synchronous pipelines, or `webgpuInspector.bindGroupErrorScopes = true` for bind groups. These options add work and may intercept errors the application expects to catch.
+
+The inspector also reports some common mistakes as validation errors.
 
 * **Memory leaks** — a buffer, texture, or device that is garbage collected without being explicitly
   destroyed. These objects should be explicitly destroyed to avoid GPU memory leaks.
-* **Expired canvas texture use** — using a canvas texture (or a bind group containing one) after it
+* **Expired canvas texture use** — using a canvas texture after it
   has expired, for example as a render pass attachment in a later frame.
 
 ## Textures

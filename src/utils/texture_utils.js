@@ -135,7 +135,7 @@ export class TextureUtils {
 
     const dst = this.device.createTexture({ format, size, usage });
 
-    if (src.sampleCount === 1 && depthOrArrayLayers === 6) {
+    if (src.sampleCount === 1 && depthOrArrayLayers === 6 && width === height) {
       const srcView = src.createView({
         dimension: "cube",
         aspect: "depth-only",
@@ -169,16 +169,26 @@ export class TextureUtils {
     return dst;
   }
 
-  copyMultisampledTexture(src) {
-    const width = src.width;
-    const height = src.height;
-    const format = src.format;
-    const usage = src.usage | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC;
-    const size = [width, height, 1]
-    const dst = this.device.createTexture({ format, size, usage });
+  static canResolve(texture) {
+    // Integer and 32-bit float attachments cannot use a fixed-function resolve.
+    return !!(texture.usage & GPUTextureUsage.RENDER_ATTACHMENT) &&
+      /^(?:r8unorm|rg8unorm|(?:rgba|bgra)8unorm(?:-srgb)?|rgb10a2unorm|(?:r|rg|rgba)16float)$/.test(texture.format);
+  }
 
-    this.blitTexture(src.createView(), src.format, src.sampleCount, dst.createView(), format);
-
+  copyMultisampledTexture(src, commandEncoder) {
+    const { width, height, format } = src;
+    const dst = this.device.createTexture({
+      format, size: [width, height],
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING
+    });
+    // Resolve the stored samples after the producing pass, in the same encoder.
+    // The display blit is a separate submission with color/range transformations.
+    const encoder = commandEncoder ?? this.device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({ colorAttachments: [{
+      view: src.createView(), resolveTarget: dst.createView(), loadOp: "load", storeOp: "store"
+    }] });
+    pass.end();
+    if (!commandEncoder) this.device.queue.submit([encoder.finish()]);
     return dst;
   }
 
@@ -262,19 +272,20 @@ export class TextureUtils {
         : ((formatInfo?.sampleType === "uint") ? this.computeMinMaxU32Pipeline :
            (formatInfo?.sampleType === "sint") ? this.computeMinMaxS32Pipeline : this.computeMinMaxPipeline);
 
-    const minMaxBindGroup = this.device.createBindGroup({
+    if (sampleCount === 1) {
+      const minMaxBindGroup = this.device.createBindGroup({
         layout: minMaxPipeline.getBindGroupLayout(0),
         entries: [
-            { binding: 0, resource: srcView },
-            { binding: 1, resource: { buffer: this.minMaxStorageBuffer } }
+          { binding: 0, resource: srcView },
+          { binding: 1, resource: { buffer: this.minMaxStorageBuffer } }
         ]
-    });
-
-    const computePass = commandEncoder.beginComputePass();
-    computePass.setPipeline(minMaxPipeline);
-    computePass.setBindGroup(0, minMaxBindGroup);
-    computePass.dispatchWorkgroups(1);
-    computePass.end();
+      });
+      const computePass = commandEncoder.beginComputePass();
+      computePass.setPipeline(minMaxPipeline);
+      computePass.setBindGroup(0, minMaxBindGroup);
+      computePass.dispatchWorkgroups(1);
+      computePass.end();
+    }
 
     if (display) {
       this.device.queue.writeBuffer(this.displayUniformBuffer, 0,
@@ -988,8 +999,7 @@ TextureUtils.multisampleBlitShader = `
     output.position = vec4f(posTex[vertexIndex].xy, 0.0, 1.0);
     return output;;
   }
-  @group(0) @binding(0) var texSampler: sampler;
-  @group(0) @binding(1) var texture: texture_multisampled_2d<f32>;
+  @group(0) @binding(0) var texture: texture_multisampled_2d<f32>;
   struct Display {
     exposure: f32,
     channels: f32,

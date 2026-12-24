@@ -227,6 +227,10 @@ Building the project requires an installation of [Node.js](https://nodejs.org/en
 - Compile the project: `npm run build`.
 - Compile on file changes: `npm run watch`.
 
+Run `node --test "test/unit/*.test.js"` for the unit tests. To exercise the built extension, run `npm run plugin:deps` and then `node test/page_impact.cjs "/path/to/chrome"` with a WebGPU-capable Chrome for Testing executable. This uses temporary browser profiles, serves a fixture on localhost and compares idle navigation with and without the extension. The timing is diagnostic and varies by machine.
+
+Open `test/inspector_overhead_benchmark.html` to measure CPU time through queue submission. Compare the default run with `?inspect=1`, `?disconnected=1` and `?record=1` separately. These modes load the bundles directly and exclude extension messaging and GPU completion.
+
 Update the plugin version from rollup.config.js.
 
 After the project is built:

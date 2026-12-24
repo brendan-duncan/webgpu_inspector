@@ -312,7 +312,7 @@ export class ObjectDatabase {
       return;
     }
     texture.imageDataPending[mipLevel] = true;
-    this.port.postMessage({ action: PanelActions.RequestTexture, id: texture.id, mipLevel: mipLevel ?? 0 });
+    this.port.postMessage({ action: PanelActions.RequestTexture, id: texture.id, mipLevel: mipLevel ?? 0, captureId: this.captureId });
   }
 
   removeErrorsForObject(id) {
@@ -507,7 +507,7 @@ export class ObjectDatabase {
       object.addDependency(this.getObject(object.descriptor.fragment?.module?.__id));
       object.incrementDepenencyReferenceCount();
     } else if (object instanceof GPU.ComputePipeline) {
-      this.computePipelines.set(id, object);
+      (pending ? this.pendingComputePipelines : this.computePipelines).set(id, object);
       object.addDependency(this.getObject(object.descriptor.layout?.__id));
       object.addDependency(this.getObject(object.descriptor.compute?.module?.__id));
       object.incrementDepenencyReferenceCount();

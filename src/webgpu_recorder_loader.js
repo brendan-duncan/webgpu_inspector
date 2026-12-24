@@ -3,7 +3,12 @@
 import coreLoader from "webgpu_recorder_core_func";
 
 const webgpuRecorderLoadedKey = "WEBGPU_RECORDER_LOADED";
-const recorderMessage = sessionStorage.getItem(webgpuRecorderLoadedKey);
+let recorderMessage;
+try {
+  recorderMessage = sessionStorage.getItem(webgpuRecorderLoadedKey);
+} catch {
+  // Storage is unavailable in opaque or sandboxed documents.
+}
 
 // Parse a recordFrame field (a possibly-empty comma-joined list of absolute frame indices) into
 // the form the recorder expects: null (wait for a trigger), a single number, or an array.
@@ -31,7 +36,7 @@ if (recorderMessage) {
   const continuous = data[5] === "true";
   const output = data[6] || "html";
   const removeUnusedResources = true;
-  const messageRecording = true;
+  const messageRecording = output !== "binary" || dl === "false" || dl === false;
 
   const download = dl === null ? true : dl === "false" ? false : dl === "true" ? true : dl;
 
@@ -71,7 +76,7 @@ if (window) {
         const continuous = !!message.continuous;
         const output = message.output || "html";
         const removeUnusedResources = true;
-        const messageRecording = true;
+        const messageRecording = output !== "binary" || dl === "false" || dl === false;
 
         const download = dl === null ? true : dl === "false" ? false : dl === "true" ? true : dl;
 

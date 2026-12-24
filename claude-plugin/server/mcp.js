@@ -364,6 +364,10 @@ export function createMcpServer(deps) {
             description: "Number of frames to capture (default 1).",
             minimum: 1
           },
+          maxCaptureSize: {
+            type: "integer", minimum: -1,
+            description: "Total buffer and texture readback budget in bytes per captured frame. Use -1 for unlimited."
+          },
           maxBufferSize: {
             type: "integer",
             description: "Optional cap, in bytes, applied to EVERY captured buffer payload " +
@@ -991,6 +995,7 @@ export function createMcpServer(deps) {
       const meta = await bridge.requestCapture({
         pageId: args.pageId,
         frames: args.frames,
+        maxCaptureSize: args.maxCaptureSize,
         maxBufferSize,
         maxTextureSize,
         passLabel: args.passLabel,

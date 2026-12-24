@@ -163,12 +163,12 @@ export class RecorderPanel {
 
     port.addListener((message) => {
       switch (message.action) {
-        case Actions.RecordingDataCount: {
-          if (message.count === 0) {
-            self._recorderData.dataReady = true;
-          }
+        case Actions.RecordingBinary:
+          self._recorderData.addBinaryChunk(message);
           break;
-        }
+        case Actions.RecordingDataCount:
+          self._recorderData.beginRecording(message.count);
+          break;
         case Actions.RecordingData: {
           const data = message.data;
           const type = message.type;

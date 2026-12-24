@@ -130,8 +130,8 @@ export class Texture extends GPUObject {
     }
 
     if (this.imageData[mipLevel]) {
-      const bytesPerRow = this.bytesPerRow >> mipLevel;
-      const height = this.height >> mipLevel;
+      const bytesPerRow = this.getBytesPerRow(mipLevel);
+      const height = Math.max(1, this.height >> mipLevel);
       const offset = (z * bytesPerRow * height) + y * bytesPerRow + x * this.texelByteSize;
       const imageData = this.imageData[mipLevel];
       switch (this.format) {
@@ -338,7 +338,7 @@ export class Texture extends GPUObject {
     const mipWidth = this.width >> level;
     const mipHeight = this.height >> level;
     const mipDepthOrArrayLayers = this.dimension === "3d" ? this.depthOrArrayLayers >> level : this.depthOrArrayLayers;
-    return [mipWidth, mipHeight, mipDepthOrArrayLayers];
+    return [Math.max(1, mipWidth), Math.max(1, mipHeight), Math.max(1, mipDepthOrArrayLayers)];
   }
 
   get resolutionString() {
@@ -371,9 +371,13 @@ export class Texture extends GPUObject {
   }
 
   get bytesPerRow() {
-    const width = this.width;
-    const texelByteSize = this.texelByteSize;
-    return (width * texelByteSize + 255) & ~0xff;
+    return this.getBytesPerRow(0);
+  }
+
+  getBytesPerRow(mipLevel) {
+    const info = TextureFormatInfo[this.format];
+    const blocks = Math.ceil(Math.max(1, this.width >> mipLevel) / (info?.blockWidth || 1));
+    return Math.ceil(blocks * this.texelByteSize / 256) * 256;
   }
 
   get isDepthStencil() {

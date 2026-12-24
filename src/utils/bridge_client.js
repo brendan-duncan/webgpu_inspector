@@ -370,6 +370,7 @@ export class BridgeClient {
     this._activeRequestId = msg.requestId;
     this._framesRemaining = Math.max(1, (msg.frames | 0) || 1);
     this._captureOptions = {
+      maxCaptureSize: typeof msg.maxCaptureSize === "number" ? msg.maxCaptureSize : undefined,
       maxBufferSize: (typeof msg.maxBufferSize === "number") ? msg.maxBufferSize : undefined,
       maxTextureSize: (typeof msg.maxTextureSize === "number") ? msg.maxTextureSize : undefined,
       passLabel: msg.passLabel,

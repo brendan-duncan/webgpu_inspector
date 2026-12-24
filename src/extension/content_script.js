@@ -81,7 +81,7 @@ function forwardToBackground(message) {
   }
 
   try {
-    port.postMessage(message);
+    pagePort().postMessage(message);
   } catch (e) {
     console.error("[WebGPU Inspector] Error sending message from page:", e);
   }
@@ -119,11 +119,14 @@ function injectScriptNode(name, url, attributes) {
   (document.head || document.documentElement).appendChild(script);
 }
 
-// Create a message port to communicate with the background script.
-// readyAction posts PageReady on every (re)connect so the background can
-// re-register this port after a service-worker restart without waiting for
-// user-driven traffic.
-const port = new MessagePort("webgpu-inspector-page", 0, (message) => {
+// Idle documents need only the control listener. Create the persistent port
+// on the first outgoing event so ordinary navigation doesn't wake the worker.
+let port = null;
+function pagePort() {
+  return port ??= new MessagePort("webgpu-inspector-page", 0, handleControl, Actions.PageReady);
+}
+
+function handleControl(message) {
   let action = message.action;
   if (!action) {
     return;
@@ -205,11 +208,15 @@ const port = new MessagePort("webgpu-inspector-page", 0, (message) => {
     }
     reloadFromTopFrame();
   }
-}, Actions.PageReady);
+}
+
+chrome.runtime.onMessage.addListener(message => {
+  if (message?.__webgpuInspector) handleControl(message);
+});
 
 window.addEventListener('pageshow', (event) => {
   if (event.persisted) {
-    port.reset();
+    port?.reset();
   }
 });
 
@@ -219,11 +226,15 @@ window.addEventListener("__WebGPURecorder", handleMessageEvent);
 
 // Fallback for browsers which don't support the "world" property on content_scripts
 if (!isChromium() && (navigator.userAgent.indexOf("Safari") !== -1 || isFirefox())) {
-  if (sessionStorage.getItem(webgpuInspectorLoadedKey)) {
-    injectScriptNode("__webgpu_inspector", chrome.runtime.getURL("webgpu_inspector_loader.js"));
+  let recordMessage;
+  try {
+    if (sessionStorage.getItem(webgpuInspectorLoadedKey)) {
+      injectScriptNode("__webgpu_inspector", chrome.runtime.getURL("webgpu_inspector_loader.js"));
+    }
+    recordMessage = sessionStorage.getItem(webgpuRecorderLoadedKey);
+  } catch {
+    // Opaque frames can deny access to session storage.
   }
-
-  const recordMessage = sessionStorage.getItem(webgpuRecorderLoadedKey);
   if (recordMessage) {
     const data = recordMessage.split("%");
     const attributes = {
@@ -248,5 +259,3 @@ if (!isChromium() && (navigator.userAgent.indexOf("Safari") !== -1 || isFirefox(
     injectScriptNode("__webgpu_recorder", chrome.runtime.getURL("webgpu_recorder_loader.js"), attributes);
   }
 }
-
-// PageReady is sent automatically by MessagePort on every (re)connect via readyAction.

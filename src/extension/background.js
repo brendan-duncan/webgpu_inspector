@@ -191,6 +191,19 @@ chrome.runtime.onConnect.addListener((port) => {
       return;
     }
 
+    // A tab can have idle frames with no open port, including a newly navigated
+    // top frame. Wake all frames for session controls. Object traffic stays on
+    // the registered ports and does not need a second delivery path.
+    if (port.name === PANEL_PORT && chrome.tabs?.sendMessage &&
+        [PanelActions.InitializeInspector, PanelActions.InitializeRecorder, PanelActions.Capture,
+          PanelActions.RecordFrame, PanelActions.FramePause].includes(message.action)) {
+      chrome.tabs.sendMessage(tabId, message, () => {
+        // No receiver on restricted URLs or while a document is navigating.
+        void chrome.runtime.lastError;
+      });
+      return;
+    }
+
     if (port.name === "webgpu-inspector-panel" && portMap.has("webgpu-inspector-page")) {
       postMessageToPorts(portMap.get("webgpu-inspector-page"), message);
     }

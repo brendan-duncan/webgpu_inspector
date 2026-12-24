@@ -115,6 +115,7 @@ export class GPUObjectWrapper {
     // Mirrors the inspector's "a frame capture is recording" state. While false,
     // CallKind.Command methods skip onPreCall/onPostCall entirely.
     this.captureActive = false;
+    this.suspended = false;
     // Set once a live shader edit has created a replacement pipeline or bind group;
     // until then setPipeline/setBindGroup have nothing to substitute.
     this.replacementsActive = false;
@@ -283,6 +284,7 @@ export class GPUObjectWrapper {
 
   _wrapMethod(method, origMethod, kind) {
     const self = this;
+    if (typeof origMethod !== "function") return origMethod;
     kind = kind ?? CallKind.Generic;
     // Decided once per wrapped method, not per call: whether this method creates
     // an object whose creation site the "Object Stacktraces" setting records.
@@ -304,6 +306,11 @@ export class GPUObjectWrapper {
     // stacktraces a capture records (see stacktrace.js, which skips this frame).
     return function () {
       const object = this;
+      if (self.suspended && !self.captureActive && !self.replacementsActive &&
+          !self.ablation && method !== "submit" && method !== "finish" &&
+          method !== "destroy" && kind !== CallKind.EndPass) {
+        return origMethod.apply(object, arguments);
+      }
 
       // A live pass ablation drops this call if the pass is marked for it.
       if (ablationRole !== AblationRole.None && self.ablation !== null && object.__ablate === ablationRole) {
@@ -370,18 +377,13 @@ export class GPUObjectWrapper {
       }
 
       // Call the original method.
-      // destroy() on a buffer with pending mapAsync throws AbortError — suppress it.
       let result;
       try {
         result = origMethod.apply(object, args);
-      } catch (e) {
-        if (method === "destroy") {
-          if (self.onPostCall !== null) {
-            self.onPostCall(object, method, args, undefined, undefined, isBundle);
-          }
-          return undefined;
-        }
-        throw e;
+      } catch (error) {
+        // A synchronous WebIDL conversion failure still needs to close our scope.
+        if (args.__inspectorScope) object.popErrorScope().catch(console.error);
+        throw error;
       }
 
       if (isBeginRenderPass && self.ablation !== null) {

@@ -19,7 +19,12 @@ const webgpuInspectorStacktracesKey = "WEBGPU_INSPECTOR_STACKTRACES";
 // This happens when you start the inspector from the devtools panel.
 // That action will set the session storage key and then reload the page.
 // When the page reloads we see the key here and start the inspector.
-const inspectMessage = sessionStorage.getItem(webgpuInspectorLoadedKey);
+let inspectMessage;
+try {
+  inspectMessage = sessionStorage.getItem(webgpuInspectorLoadedKey);
+} catch {
+  // Storage is unavailable in opaque or sandboxed documents.
+}
 if (inspectMessage) {
   // Defer removal until the window's load event. Same-origin iframes share
   // sessionStorage with the top frame: if the first loader to run removes

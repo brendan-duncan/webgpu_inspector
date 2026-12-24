@@ -49,6 +49,7 @@
       the number reflects CPU overhead, not rendering.
       <br><br>
       Query parameters:
+      <code>?record=1</code> arms the on-demand recorder. <code>?disconnected=1</code> simulates closing the panel.
       <code>?inspect=1</code> loads the built inspector from
       <code>extensions/chrome/webgpu_inspector.js</code> before any WebGPU call;
       <code>?stacks=1</code> also turns on object creation stacktraces.
@@ -60,16 +61,18 @@
 
     <script>
 const params = new URLSearchParams(location.search);
-const useInspector = params.get("inspect") === "1";
+const disconnected = params.get("disconnected") === "1";
+const useInspector = params.get("inspect") === "1" || disconnected;
+const useRecorder = params.get("record") === "1";
 const useStacks = params.get("stacks") === "1";
 
-function loadInspector() {
+function loadInspector(filename) {
   // Must run before any WebGPU object is created so the prototypes are patched.
   return new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = "../extensions/chrome/webgpu_inspector.js";
+    script.src = "../extensions/chrome/" + filename;
     script.onload = resolve;
-    script.onerror = () => reject(new Error("failed to load webgpu_inspector.js — run `npm run build` first"));
+    script.onerror = () => reject(new Error("failed to load " + filename + " — run `npm run build` first"));
     document.head.appendChild(script);
   });
 }
@@ -107,12 +110,17 @@ async function main() {
   }
 
   if (useInspector) {
-    await loadInspector();
-    document.getElementById("inspectorState").textContent = "on";
+    await loadInspector("webgpu_inspector.js");
+    if (disconnected) self.webgpuInspector._setPanelConnected(false);
+    document.getElementById("inspectorState").textContent = disconnected ? "disconnected" : "on";
     if (useStacks && self.webgpuInspector) {
       self.webgpuInspector.recordStacktraces = true;
       document.getElementById("stackState").textContent = "on";
     }
+  } else if (useRecorder) {
+    sessionStorage.setItem("WEBGPU_RECORDER_LOADED", "1%benchmark%false%2%%true%binary");
+    await loadInspector("webgpu_recorder_loader.js");
+    document.getElementById("inspectorState").textContent = "recorder waiting";
   }
 
   const canvas = document.getElementById("webgpu_canvas");

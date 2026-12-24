@@ -1,3 +1,4 @@
+import { decodeBase64 } from "../utils/base64.js";
 import { Signal } from "../utils/signal.js";
 import { TextureUtils } from "../utils/texture_utils.js";
 
@@ -39,6 +40,10 @@ async function fetchArrayBuffer(url, type, length) {
 export class RecorderData {
   constructor(window) {
     this.window = window;
+    this._generation = 0;
+    this._previewId = 0;
+    this._preview = Promise.resolve();
+    this._incoming = new Map();
     this.data = [];
     // Per-data-blob TypedArray type name (e.g. "Uint8Array", "Float32Array"), kept in parallel with
     // `data` so a loaded recording can be re-serialized back to a faithful .wgpu / .html.
@@ -105,8 +110,16 @@ export class RecorderData {
 
   // Discard everything: runtime state and the recorded commands/data. Used when starting a new
   // recording.
-  clear() {
-    this._resetExecutionState();
+  clear(keepIncoming = false) {
+    this._generation++;
+    this._previewId++;
+    this._published = false;
+    if (!keepIncoming) {
+      for (const partial of this._incoming.values()) clearTimeout(partial.timeout);
+      this._incoming.clear();
+    }
+    // An async pipeline or map may still be executing against this device.
+    this._preview = this._preview.then(() => this._resetExecutionState());
     this.data = [];
     this.dataTypes = [];
     this.initializeCommands = [];
@@ -720,8 +733,46 @@ export class RecorderData {
     return size || { width: 800, height: 600 };
   }
 
+  // Legacy command streams begin with a data-count header for every recording.
+  beginRecording(count) {
+    this.clear();
+    this.dataReady = count === 0;
+  }
+
+  // Assemble worker exports independently. Keep the last complete recording
+  // usable until all chunks have arrived. Never allocate based on a header alone.
+  addBinaryChunk({ recordingId, size, offset, chunk }) {
+    if (!Number.isSafeInteger(size) || size < 12 || !Number.isSafeInteger(offset) || offset < 0) return;
+    let partial = this._incoming.get(recordingId);
+    if (offset === 0) {
+      clearTimeout(partial?.timeout);
+      partial = { size, next: 0, chunks: [] };
+      this._incoming.set(recordingId, partial);
+    }
+    if (!partial || partial.next !== offset || partial.size !== size) return;
+    clearTimeout(partial.timeout);
+    this._incoming.delete(recordingId);
+    const bytes = decodeBase64(chunk);
+    if (!bytes.length || offset + bytes.length > size) return;
+    partial.chunks.push(bytes);
+    partial.next += bytes.length;
+    if (partial.next < size) {
+      this._incoming.set(recordingId, partial);
+      partial.timeout = setTimeout(() => this._incoming.delete(recordingId), 30000);
+      return;
+    }
+    const data = new Uint8Array(size);
+    let cursor = 0;
+    for (const part of partial.chunks) {
+      data.set(part, cursor);
+      cursor += part.length;
+    }
+    this.loadBinary(data.buffer, true);
+  }
+
   _checkReady() {
-    if (this.ready) {
+    if (this.ready && !this._published) {
+      this._published = true;
       this.onReady.emit();
     }
   }
@@ -738,7 +789,9 @@ export class RecorderData {
       return;
     }
 
+    const generation = this._generation;
     fetchArrayBuffer(data, type, 0).then((x) => {
+      if (generation !== this._generation) return;
       this.data[index] = x;
       this._dataCount++;
       this.dataReady = this._dataCount >= count;
@@ -797,8 +850,7 @@ export class RecorderData {
   //   "WGPR" | version u32 | headerLen u32 | header(JSON utf8) | rawData
   // header = { canvasWidth, canvasHeight, init:[cmd], frames:[[cmd]], data:[{type,length,offset}] }
   // where each cmd has its args as a JSON string and the data table offsets index into rawData.
-  loadBinary(arrayBuffer) {
-    this.clear();
+  loadBinary(arrayBuffer, streaming = false) {
 
     try {
       const u8 = new Uint8Array(arrayBuffer);
@@ -812,6 +864,7 @@ export class RecorderData {
       const dataStart = 12 + headerLength;
       const header = JSON.parse(new TextDecoder().decode(new Uint8Array(arrayBuffer, 12, headerLength)));
 
+      this.clear(streaming);
       // Preserve the metadata needed to export this recording again.
       this.canvasWidth = header.canvasWidth | 0;
       this.canvasHeight = header.canvasHeight | 0;
@@ -847,7 +900,7 @@ export class RecorderData {
 
       this.dataReady = true;
       this._commandsReady = true;
-      this.onReady.emit();
+      this._checkReady();
     } catch (e) {
       console.error(`Failed to load binary recording: ${e.message}`);
     }
@@ -866,7 +919,15 @@ export class RecorderData {
     return this._objectMap.get(id);
   }
 
-  async executeCommands(canvas, frameIndex, commandIndex = -1) {
+  executeCommands(canvas, frameIndex, commandIndex = -1) {
+    const id = ++this._previewId;
+    this._preview = this._preview.then(() => {
+      if (id === this._previewId) return this._executePreview(canvas, frameIndex, commandIndex, id);
+    }).catch(error => console.error("Recording preview failed", error));
+    return this._preview;
+  }
+
+  async _executePreview(canvas, frameIndex, commandIndex, id) {
     // Reset only the runtime GPU state, not the recorded commands/data we're about to replay.
     this._resetExecutionState();
 
@@ -878,6 +939,7 @@ export class RecorderData {
 
     let ci = 0;
     for (const command of this.initializeCommands) {
+      if (id !== this._previewId) return;
       // Disabled commands (explicit or implicit) are excluded from playback and the saved recording.
       if (command && command._effectiveDisabled) {
         ci++;
@@ -904,6 +966,7 @@ export class RecorderData {
       ci = 0;
       const hasFrameCommandIndex = hasCommandIndex && fi === frameIndex;
       for (const command of frame) {
+        if (id !== this._previewId) return;
         // Disabled commands (explicit or implicit) are excluded from playback and the saved recording.
         if (command && command._effectiveDisabled) {
           ci++;
@@ -992,6 +1055,7 @@ export class RecorderData {
       }
     }
 
+    if (id !== this._previewId) return;
     if (lastPass instanceof GPURenderPassEncoder) {
       if (lastPass.__descriptor?.colorAttachments?.length > 0) {
         const colorOutput0 = this._getObject(

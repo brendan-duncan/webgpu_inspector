@@ -118,13 +118,10 @@ export class CapturePanel {
     this.statistics = new CaptureStatistics();
 
     this._captureData = null;
-    // The TabWidget is created once and survives every capture. Each capture or
-    // imported JSON file adds a new tab. The active and live tabs may differ:
-    // active is the one the user is looking at, live is the one currently
-    // receiving stream-in data from a running capture.
+    this._streams = new Map();
+    // Several worker or frame streams can be receiving data concurrently.
     this._captureTabs = [];
     this._activeTabState = null;
-    this._liveTabState = null;
     // Imported captures are placed in their own ID namespace so they don't
     // collide with live objects in the database. Each import bumps this by 1B.
     this._nextImportIdOffset = 1_000_000_000;
@@ -154,7 +151,7 @@ export class CapturePanel {
         .then(() => downloadCapture(
           state.frame,
           state.commands,
-          self.database,
+          state.captureData?.database ?? self.database,
           state.statistics,
           "__buildVersion",
           state.frames
@@ -325,39 +322,38 @@ export class CapturePanel {
       }
     });
 
-    port.addListener((message) => {
-      if (!self._captureData) {
+    port.addListener(message => {
+      const id = message.captureId;
+      if (!id) return;
+      if (message.action === Actions.CaptureStarted) {
+        if (self._streams.has(id)) return;
+        const data = new CaptureData(self.window.database, id);
+        data.captureTimestampsRequested = message.captureTimestamps;
+        self._streams.set(id, data);
+        data.onCaptureFrameResults.addListener((frame, commands) => {
+          self._captureFrameResults(frame, commands, data);
+        });
+        data.onUpdateCaptureStatus.addListener(self._updateCaptureStatus, self);
         return;
       }
+      const data = self._streams.get(id);
+      if (!data) return; // already closed
       switch (message.action) {
-        case Actions.CaptureTextureFrames: {
-          self._captureData.captureTextureFrames(message);
-          self._updateCaptureStatus();
-          break;
-        }
-        case Actions.CaptureFrameResults: {
-          self._captureData.captureFrameResults(message);
-          break;
-        }
-        case Actions.CaptureFrameCommands: {
-          self._captureData.captureFrameCommands(message);
-          break;
-        }
-        case Actions.CaptureBuffers: {
-          self._captureData.captureBuffers(message);
-          self._updateCaptureStatus();
-          break;
-        }
-        case Actions.CaptureBufferData: {
-          self._captureData.captureBufferData(message);
-          break;
-        }
-        case Actions.CaptureBufferPool: {
-          self._captureData.captureBufferPool(message);
-          break;
-        }
+        case Actions.CaptureTextureFrames: data.captureTextureFrames(message); break;
+        case Actions.CaptureFrameResults: data.captureFrameResults(message); break;
+        case Actions.CaptureFrameCommands: data.captureFrameCommands(message); break;
+        case Actions.CaptureBuffers: data.captureBuffers(message); break;
+        case Actions.CaptureBufferData: data.captureBufferData(message); break;
+        case Actions.CaptureBufferPool: data.captureBufferPool(message); break;
+        case Actions.CaptureReadFailed: data.readFailed(message); break;
+        default: return;
       }
+      self._updateCaptureStatus();
     });
+  }
+
+  captureStream(id) {
+    return this._streams.get(id);
   }
 
   /**
@@ -429,8 +425,7 @@ export class CapturePanel {
     this._selectedCommandRefreshScheduled = true;
     requestAnimationFrame(() => {
       this._selectedCommandRefreshScheduled = false;
-      const liveState = this._liveTabState;
-      if (liveState && liveState === this._activeTabState && this._lastSelectedCommand) {
+      if (this._activeTabState && this._lastSelectedCommand) {
         this._lastSelectedCommand.element.click();
       }
     });
@@ -441,7 +436,7 @@ export class CapturePanel {
    * @returns {Object} The capture database.
    */
   get database() {
-    return this.window.database;
+    return this._activeTabState?.captureData?.database ?? this.window.database;
   }
 
   /**
@@ -505,37 +500,28 @@ export class CapturePanel {
   }
 
   /**
-   * Captures objects from command arguments, tracking them in the database and
-   * recording which IDs the active tab is referencing so they can be released
-   * when the tab is closed.
-   * @param {*} args - Command arguments to process.
+   * Retain each object once for this tab. decrementReferenceCount also
+   * releases dependencies, so retain the dependency tree here too.
    */
-  _captureObjectsFromArgs(args) {
+  _retainCaptureObject(obj) {
     const state = this._activeTabState;
+    if (!state || !obj || state.retainedObjects.has(obj.id)) return;
+    this.window.database.capturedObjects.set(obj.id, obj);
+    obj.incrementReferenceCount();
+    obj.incrementDepenencyReferenceCount();
+    state.retainedObjects.set(obj.id, obj);
+  }
+
+  _captureObjectsFromArgs(args) {
     if (args instanceof Array || args instanceof Object) {
       for (const m in args) {
         const arg = args[m];
         if (arg instanceof Object) {
           if (arg.__id !== undefined) {
-            const obj = this._getObject(arg.__id);
-            if (obj) {
-              this.database.capturedObjects.set(arg.__id, obj);
-              obj.incrementReferenceCount();
-              if (state) {
-                state.capturedObjectIds.add(arg.__id);
-              }
-
-              if (obj instanceof TextureView) {
-                const texture = this.database.getTextureFromView(obj);
-                if (texture) {
-                  this.database.capturedObjects.set(texture.id, texture);
-                  texture.incrementReferenceCount();
-                  if (state) {
-                    state.capturedObjectIds.add(texture.id);
-                  }
-                }
-              }
-            }
+            const database = this.window.database;
+            const obj = database.getObject(arg.__id);
+            this._retainCaptureObject(obj);
+            if (obj instanceof TextureView) this._retainCaptureObject(database.getTextureFromView(obj));
           } else {
             this._captureObjectsFromArgs(arg);
           }
@@ -549,8 +535,13 @@ export class CapturePanel {
    * @param {number} frame - The frame number.
    * @param {Array<Command>} commands - Array of commands for the frame.
    */
-  _captureFrameResults(frame, commands) {
-    this._buildCaptureTab({ frame, commands, source: "live", captureData: this._captureData, frames: this._captureData?.frames ?? null });
+  _captureFrameResults(frame, commands, data) {
+    this._captureData = data;
+    this._buildCaptureTab({ frame, commands, source: "live", captureData: data, frames: data.frames });
+    for (const [passId, textures] of data.renderPassTextures) {
+      for (const texture of textures) this._addRenderPassThumbnail(data.tab, texture, passId);
+    }
+    this._updateCaptureStatus();
   }
 
   /**
@@ -581,13 +572,13 @@ export class CapturePanel {
       commandInfoContents: null,
       captureContents: null,
       lastSelectedCommand: null,
-      capturedObjectIds: new Set(),
+      retainedObjects: init.captureData?.database?.retainedObjects ?? new Map(),
       importedObjectIds: init.importedObjectIds || new Set(),
       captureData: init.captureData || null
     };
 
     // Activate the new state immediately so that render-time click handlers
-    // (which write `lastSelectedCommand`, `capturedObjectIds`, etc.) target
+    // (which write `lastSelectedCommand`, `retainedObjects`, etc.) target
     // this tab. The tab's content won't be visible to the user until addTab +
     // activeTab assignment at the end of the function.
     this._activeTabState = state;
@@ -599,7 +590,7 @@ export class CapturePanel {
     this._lastSelectedCommand = null;
 
     if (source === "live") {
-      this._liveTabState = state;
+      if (state.captureData) state.captureData.tab = state;
     }
 
     const captureContents = new Div(null, { style: "overflow: hidden; white-space: nowrap; height: 100%; min-height: 0; display: flex;" });
@@ -765,6 +756,16 @@ export class CapturePanel {
     new Div(menu, { class: "menu-heading", text: "Capture Settings" });
     const row = () => new Div(menu, { class: "menu-setting" });
 
+    this.passLabel = "";
+    new TextInput(row(), { placeholder: "Pass label regex", title: "Limit readbacks to matching pass labels",
+      onEdit: value => { this.passLabel = value; } });
+    // Total staging budget for this capture, shared across all requested frames.
+    this.maxCaptureMB = 256;
+    const budget = row();
+    new Span(budget, { text: "Readback budget (MB, 0 unlimited)" });
+    new NumberInput(budget, { value: this.maxCaptureMB, min: 0, step: 16, precision: 0,
+      style: "width: 60px;", onChange: value => { this.maxCaptureMB = value; } });
+
     // Captured buffer bytes can dominate a capture; cap them when needed.
     this.maxBufferSizeMB = 1;
     this.useMaxBufferSize = false;
@@ -884,11 +885,6 @@ export class CapturePanel {
    */
   _startCapture(overrides = {}) {
     try {
-      this._captureData = new CaptureData(this.database);
-      this._captureData.captureTimestampsRequested = this.captureTimestamps;
-      this._captureData.onCaptureFrameResults.addListener(this._captureFrameResults, this);
-      this._captureData.onUpdateCaptureStatus.addListener(this._updateCaptureStatus, this);
-
       const frame = overrides.frame ?? (this.captureMode === 1 ? this.captureSpecificFrame : -1);
       // The UI works in MB; the capture protocol is in bytes.
       const maxBufferSize = this.useMaxBufferSize ? Math.max(1, Math.round(this.maxBufferSizeMB * 1024 * 1024)) : -1;
@@ -902,6 +898,9 @@ export class CapturePanel {
       // way the Inspect panel's Start button does.
       this.port.postMessage({
         action: PanelActions.Capture,
+        requestId: crypto.randomUUID(),
+        passLabel: this.passLabel,
+        maxCaptureSize: this.maxCaptureMB > 0 ? this.maxCaptureMB * 1024 * 1024 : -1,
         captureFrameCount: overrides.frameCount ?? this.captureFrameCount,
         maxBufferSize,
         maxTextureSize,
@@ -1280,7 +1279,7 @@ export class CapturePanel {
     return captureToText(
       state.frame,
       state.commands,
-      this.database,
+      state.captureData?.database ?? this.database,
       state.statistics,
       "__buildVersion",
       state.frames
@@ -1355,6 +1354,8 @@ export class CapturePanel {
     const state = panel && panel._captureState;
     if (state) {
       this._activeTabState = state;
+      this._captureData = state.captureData;
+      this._updateCaptureStatus();
       this._captureCommands = state.commands;
       this._frameImageList = state.frameImageList;
       this._gpuTextureMap = state.gpuTextureMap;
@@ -1366,6 +1367,7 @@ export class CapturePanel {
     } else if (panel == null) {
       // All tabs closed.
       this._activeTabState = null;
+      this._captureData = null;
       this._captureCommands = null;
       this._frameImageList = [];
       this._gpuTextureMap = new Map();
@@ -1396,9 +1398,12 @@ export class CapturePanel {
     if (idx >= 0) {
       this._captureTabs.splice(idx, 1);
     }
-    if (state === this._liveTabState) {
-      this._liveTabState = null;
-      this._captureData = null;
+    if (state.captureData) {
+      this._streams.delete(state.captureData.captureId);
+      if (this._captureData === state.captureData) this._captureData = null;
+      state.captureData.tab = null;
+      state.captureData.dispose();
+      this._updateCaptureStatus();
     }
     // Release preview GPU textures.
     if (state.gpuTextureMap) {
@@ -1409,15 +1414,17 @@ export class CapturePanel {
       });
       state.gpuTextureMap.clear();
     }
-    // Decrement reference counts for objects this tab captured. Stale entries
-    // in `database.capturedObjects` are harmless — `getObject` checks
-    // `allObjects` first — so we don't try to surgically remove them here.
-    for (const id of state.capturedObjectIds) {
-      const obj = this.database.getObject(id);
-      if (obj) {
-        obj.decrementReferenceCount();
+    // Release the exact objects retained by the tab, even after a page reload
+    // reuses the same ids. Keep entries that another capture still references.
+    const database = this.window.database;
+    for (const [id, obj] of state.retainedObjects) {
+      obj.decrementReferenceCount();
+      if (database.capturedObjects.get(id) === obj &&
+          !this._captureTabs.some(tab => tab.retainedObjects.get(id) === obj)) {
+        database.capturedObjects.delete(id);
       }
     }
+    state.retainedObjects.clear();
     // Imported tabs own their objects outright; drop them from the database.
     for (const id of state.importedObjectIds) {
       this.database.capturedObjects.delete(id);
@@ -2477,7 +2484,7 @@ export class CapturePanel {
                     break;
                   }
                 }
-              }F
+              }
             }
           } else if (vertexId !== undefined && vertexId === fragmentId) {
             const module = this._getObject(vertexId);
@@ -4460,9 +4467,9 @@ export class CapturePanel {
   /**
    * Handles texture data chunk loaded event.
    */
-  _textureDataChunkLoaded() {
-    if (this._captureData) {
-      this._captureData.captureTextureDataChunk();
+  _textureDataChunkLoaded(id, passId, mipLevel, offset, size, index, count, chunk, data) {
+    if (data) {
+      data.captureTextureDataChunk();
       this._updateCaptureStatus();
     }
   }
@@ -4515,7 +4522,7 @@ export class CapturePanel {
     }
     const textures = [];
     for (const id of ids) {
-      const texture = this.database.getObject(id);
+      const texture = state.captureData.database.getObject(id);
       if (!(texture instanceof Texture)) {
         ids.delete(id);
         continue;
@@ -4536,7 +4543,7 @@ export class CapturePanel {
    */
   _prefetchDeferredTextures(state) {
     for (const texture of this._pendingDeferredTextures(state)) {
-      this.database.requestTextureData(texture, 0);
+      state.captureData.database.requestTextureData(texture, 0);
     }
   }
 
@@ -4572,7 +4579,7 @@ export class CapturePanel {
         done();
       }, 15000);
       for (const texture of textures) {
-        this.database.requestTextureData(texture, 0);
+        state.captureData.database.requestTextureData(texture, 0);
       }
     });
   }
@@ -4599,28 +4606,17 @@ export class CapturePanel {
    * @param {Object} texture - The texture that was loaded.
    * @param {number} passId - Render pass identifier.
    */
-  _textureLoaded(texture, passId) {
-    // Textures stream in for the currently live capture. Route them to the
-    // live tab state — which may or may not be the active tab.
-    const liveState = this._liveTabState;
-    if (!this._captureData || !liveState) {
-      return;
-    }
-
-    this._captureData.captureTextureLoaded();
-
-    // Only refresh the command-info pane if the active tab is the live one;
-    // otherwise we'd churn another tab the user is looking at. Coalesced: a capture
-    // delivers many textures, and each refresh rebuilds the whole pane.
-    if (liveState === this._activeTabState && this._lastSelectedCommand) {
+  _textureLoaded(texture, passId, data) {
+    if (!data) return;
+    const state = data.tab;
+    data.captureTextureLoaded();
+    if (state && state === this._activeTabState && this._lastSelectedCommand) {
       this._scheduleSelectedCommandRefresh();
     }
-
     this._updateCaptureStatus();
-
-    if (passId !== -1 && this._addRenderPassThumbnail(liveState, texture, passId)) {
-      // Hang on to the texture in the CaptureData so it's available for serialization.
-      this._captureData.addRenderPassTexture(passId, texture);
+    if (passId >= 0) {
+      data.addRenderPassTexture(passId, texture);
+      if (state) this._addRenderPassThumbnail(state, texture, passId);
     }
   }
 

@@ -1,3 +1,4 @@
+import { bindingOffset, dynamicBindingIndices } from "../utils/capture_ranges.js";
 // GPU replay of a captured frame on the DevTools panel's own device.
 //
 // CaptureReplay materializes real GPU objects (buffers, textures, samplers,
@@ -481,34 +482,15 @@ function bindGroupUploads(replay, command, uploads, missing) {
     }
     const bglEntries = replay.database.getObject(bgObj.descriptor.layout?.__id)?.descriptor?.entries;
 
-    // Dynamic offsets arrive in positional BGL-entry order; the capture
-    // consumed them reordered by binding number. Reproduce that ordering.
-    let mappedDynamicOffsets = null;
-    const dynamicOffsets = Array.isArray(command.args[2]) ? command.args[2] : null;
-    if (bglEntries && dynamicOffsets?.length) {
-        const dynEntries = [];
-        let srcIndex = 0;
-        for (const e of bglEntries) {
-            if (e.buffer?.hasDynamicOffset) {
-                dynEntries.push({ binding: parseInt(e.binding), srcIndex: srcIndex++ });
-            }
-        }
-        dynEntries.sort((a, b) => a.binding - b.binding);
-        mappedDynamicOffsets = dynEntries.map((e) => dynamicOffsets[e.srcIndex]);
-    }
-
-    let dynIdx = 0;
+    const indices = dynamicBindingIndices(bglEntries);
+    const dynamicOffsets = command.args[2];
     for (let entryIndex = 0; entryIndex < entries.length; ++entryIndex) {
         const entry = entries[entryIndex];
         const bufferRef = entry?.resource?.buffer;
         if (!bufferRef) {
             continue;
         }
-        const layoutEntry = bglEntries ? bglEntries[entryIndex] : undefined;
-        let offset = entry.resource.offset ?? 0;
-        if (layoutEntry?.buffer?.hasDynamicOffset && mappedDynamicOffsets) {
-            offset = mappedDynamicOffsets[dynIdx++];
-        }
+        const offset = bindingOffset(entry.resource.offset, indices.get(Number(entry.binding)), dynamicOffsets);
         const bufferObj = replay.database.getObject(bufferRef.__id);
         const expected = align(entry.resource.size ?? ((bufferObj?.descriptor?.size ?? 0) - offset), 4);
         addUpload(replay, command, entryIndex, bufferRef.__id, offset, expected, uploads, missing);
@@ -661,10 +643,18 @@ export function walkPassCommands(replay, passCommands, uploads, missing, stats) 
                 state.pipelineId = args[0]?.__id;
                 break;
             case "setBindGroup":
+                if (!args[1]) {
+                    state.bindGroups[args[0]] = null;
+                    break;
+                }
                 state.bindGroups[args[0]] = { bgId: args[1]?.__id, dynamicOffsets: Array.isArray(args[2]) ? args[2] : null };
                 bindGroupUploads(replay, command, uploads, missing);
                 break;
             case "setVertexBuffer": {
+                if (!args[1]) {
+                    state.vertexBuffers[args[0]] = null;
+                    break;
+                }
                 const offset = args[2] ?? 0;
                 const bufferObj = replay.database.getObject(args[1]?.__id);
                 const expected = args[3] ?? ((bufferObj?.descriptor?.size ?? 0) - offset);

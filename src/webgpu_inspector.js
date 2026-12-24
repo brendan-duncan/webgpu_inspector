@@ -5,7 +5,7 @@ import { TextureUtils } from "./utils/texture_utils.js";
 import { Actions, PanelActions } from "./utils/actions.js";
 import { RollingAverage } from "./utils/rolling_average.js";
 import { runPassAblation, summarizeSamples } from "./utils/pass_ablation.js";
-import { alignTo } from "./utils/align.js";
+import { bindingOffset, dynamicBindingIndices, copyRangeSize, writeBufferBytes } from "./utils/capture_ranges.js";
 import { LocalCaptureStore } from "./utils/local_capture.js";
 import { encodeCaptureBinaryParts } from "./utils/capture_binary.js";
 import { BridgeClient } from "./utils/bridge_client.js";
@@ -41,7 +41,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
   // workers (see utils/worker_context.js).
   const _workerInfo = (_self.__webgpuInspectorWorkerInfo && typeof _self.__webgpuInspectorWorkerInfo === "object")
     ? _self.__webgpuInspectorWorkerInfo : null;
-  const _contextIndex = _workerInfo ? (Number(_workerInfo.index) || 0) : 0;
+  // Iframes need their own ID space too, even when they share an origin.
+  const _contextIndex = _workerInfo ? (Number(_workerInfo.index) || 0) :
+    (_window && _window !== _window.top ? allocateContextIndex(false, 0) : 0);
   const _contextIdBase = _contextIndex * ContextIdStride;
 
   // Whether the browser extension is present to receive messages. Its loader installs
@@ -53,12 +55,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
   const webgpuInspectorCaptureFrameKey = "WEBGPU_INSPECTOR_CAPTURE_FRAME";
 
-  // How much data should we send to the panel via message as a chunk. Each chunk becomes its
-  // own page→content-script→background→panel message (base64-encoded, so ~1.33x on the wire),
-  // and every hop re-serializes it, so fewer/larger chunks means far less per-message overhead
-  // for big buffer/texture captures. 16MB binary → ~21MB base64, which stays under MessagePort's
-  // ~32MB transparent-split threshold and Chrome's 64MB per-message port cap.
-  const maxDataChunkSize = (16 * 1024 * 1024); // 16MB
+  // Every hop serializes the base64 payload. Bound the work per task on
+  // the page, while still amortizing the fixed per-message overhead.
+  const maxDataChunkSize = 4 * 1024 * 1024;
   const maxBufferCaptureSize = 64 * 1024; // 64KB — light by default; raise via capture options.
 
   // High-frequency, panel-only notification messages that carry no binary payload. During capture
@@ -127,7 +126,10 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // emitted; the arrays themselves are not retained.
       this._commandDataCount = 0;
       this._frameRenderPassCount = 0; // Count of render passes in the current frame
-      this._captureTexturedBuffers = [];
+      this._captureId = null;
+      this._nextRequestId = 0;
+      this._remainingCaptureBytes = Infinity;
+      this._skippedReadbacks = 0;
       this._currentFrame = null;
       this._frameIndex = 0; // The current frame index based on requestAnimationFrame
       this._gpuFrameIndex = 0; // The frame index based on frames that have GPU work submitted
@@ -152,13 +154,12 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // while something asked for it (see _startFrameSampling).
       this._frameSampler = null;
       this._captureFrameRequest = false;
-      this._errorChecking = 1;
+      this.validationErrorScopes = false;
       // See the bindGroupErrorScopes accessor. Off by default.
       this._bindGroupErrorScopes = false;
       this._trackedObjects = new Map();
       this._bindGroupCount = 0;
       this._captureTextureRequest = new Map();
-      this._toDestroy = []; // Defer deleting temp objects until after finish
       this._objectReplacementMap = new Map(); // Map objects to their replacements <id:string, {id:string, object:WeakRef, replacement:Object}>
       this._captureBuffersCount = 0;
       // Per-capture buffer payload cap (bytes). Set in beginFrameCapture; -1 = uncapped.
@@ -168,17 +169,14 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       this._captureMaxTextureSize = -1;
       // Optional scoped-capture filter ({ passLabelRegex, passType }); null = capture everything.
       this._captureScope = null;
-      this._captureTempBuffers = [];
       // Id for each buffer-capture pool sent to the panel (CaptureBufferPool), so the
       // receiver can reassemble a multi-chunk pool.
       this._bufferPoolSerial = 0;
-      // Texture readbacks already queued this submit, keyed `${id}|${passId}|${mipLevel}`.
-      this._captureTextureKeys = new Set();
       // Per-capture write tracking for textures: texture -> { written, cleanMips }.
       // `written`: written earlier in the captured frame. `cleanMips`: mip levels
       // already read back since the texture's last write, so a later readback of
       // the same contents (a render target sampled by a later pass) is skipped.
-      this._captureTextureWrites = new Map();
+      this._captureTextureWrites = new WeakMap();
       // When true (devtools-panel captures, by default), sampled textures that the
       // frame can't have written are not read back during the capture; the panel
       // loads them on demand with RequestTexture. Their ids are listed in
@@ -233,7 +231,6 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       this._captureSerial = 0;
       this._captureFrameCount = 0;
       this._pendingMapCount = 0; // Number of pending async map requests
-      this._hasPendingDeviceDestroy = false;
       // Baseline for GPUObjectWrapper.recordStacktraces; see the accessor below.
       // Set from the loader's global once the wrapper exists.
       this._recordObjectStacktraces = false;
@@ -304,91 +301,21 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       if (_document) {
         this.scheduleStatusElements();
 
-        // If there is a document but no body yet, wait for the DOMContentLoaded event.
-        _document.addEventListener("DOMContentLoaded", () => {
-          const iframes = _document.getElementsByTagName("iframe");
-          if (iframes.length > 0) {
-            for (const iframe of iframes) {
-              iframe.addEventListener("load", () => {
-                try {
-                  if (iframe.contentWindow) {
-                    iframe.contentWindow.dispatchEvent(new CustomEvent("__WebGPUInspector", { detail: {
-                      __webgpuInspector: true,
-                      action: "webgpu_inspector_start_inspection" } }));
-                  }
-                } catch (e) {
-                  // Cross-origin iframe access denied - this is expected. The
-                  // extension injects into all frames independently, so the
-                  // iframe still gets inspected via its own content-script port;
-                  // this direct-DOM propagation is only a same-origin fast path.
-                  console.debug("[WebGPU Inspector] Cannot access cross-origin iframe:", e.message);
-                }
-              });
-            }
+        // Capture iframe load events without walking every DOM mutation or
+        // replacing document.createElement. WebGPU contexts are discovered at
+        // configure/getCurrentTexture, including offscreen and cloned canvases.
+        _document.addEventListener("load", event => {
+          if (event.target?.nodeName !== "IFRAME" || !self._messagesWanted) return;
+          try {
+            event.target.contentWindow?.dispatchEvent(new CustomEvent("__WebGPUInspector", {
+              detail: { __webgpuInspector: true, action: "webgpu_inspector_start_inspection",
+                inspectWorkers: !!_self.__webgpuInspectorInspectWorkers,
+                objectStacktraces: self.recordStacktraces }
+            }));
+          } catch {
+            // Cross-origin frames run their own extension loader.
           }
-
-          const canvases = _document.getElementsByTagName("canvas");
-          for (const canvas of canvases) {
-            self._wrapCanvas(canvas);
-          }
-        });
-
-        // Set up MutationObserver to catch dynamically added iframes that might be missed
-        if (_document && typeof MutationObserver !== 'undefined') {
-          const observer = new MutationObserver((mutations) => {
-            for (const mutation of mutations) {
-              for (const node of mutation.addedNodes) {
-                if (node.nodeName === 'IFRAME') {
-                  node.addEventListener("load", () => {
-                    try {
-                      if (node.contentWindow) {
-                        node.contentWindow.dispatchEvent(new CustomEvent("__WebGPUInspector", { detail: {
-                          __webgpuInspector: true,
-                          action: "webgpu_inspector_start_inspection" } }));
-                      }
-                    } catch (e) {
-                      // Cross-origin iframe access denied - this is expected
-                      // (see note above; per-frame injection still covers it).
-                      console.debug("[WebGPU Inspector] Cannot access cross-origin iframe:", e.message);
-                    }
-                  });
-                } else if (node.getElementsByTagName) {
-                  const nestedIframes = node.getElementsByTagName('iframe');
-                  for (const iframe of nestedIframes) {
-                    iframe.addEventListener("load", () => {
-                      try {
-                        if (iframe.contentWindow) {
-                          iframe.contentWindow.dispatchEvent(new CustomEvent("__WebGPUInspector", { detail: {
-                            __webgpuInspector: true,
-                            action: "webgpu_inspector_start_inspection" } }));
-                        }
-                      } catch (e) {
-                        // Cross-origin iframe access denied - this is expected
-                        // (see note above; per-frame injection still covers it).
-                        console.debug("[WebGPU Inspector] Cannot access cross-origin iframe:", e.message);
-                      }
-                    });
-                  }
-                }
-              }
-            }
-          });
-
-          // When the inspector is injected very early (e.g. a CDP preload
-          // script, before the document body/element exist), there is nothing
-          // to observe yet — defer until the DOM is ready.
-          const observeTarget = _document.body || _document.documentElement;
-          if (observeTarget) {
-            observer.observe(observeTarget, { childList: true, subtree: true });
-          } else {
-            _document.addEventListener("DOMContentLoaded", () => {
-              const target = _document.body || _document.documentElement;
-              if (target) {
-                observer.observe(target, { childList: true, subtree: true });
-              }
-            }, { once: true });
-          }
-        }
+        }, true);
       }
 
       this._gpuWrapper = new GPUObjectWrapper(this);
@@ -472,37 +399,6 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         }
       }, garbageCollectionInterval);
 
-      // Wrap the canvas elements so we can capture when their context is created.
-      if (_document) {
-        const canvases = _document.getElementsByTagName("canvas");
-        for (const canvas of canvases) {
-          this._wrapCanvas(canvas);
-        }
-
-        // Capture any dynamically created canvases.
-        const __createElement = _document.createElement;
-        _document.createElement = function (type) {
-          const element = __createElement.call(_document, type);
-          if (type === "canvas") {
-            self._wrapCanvas(element);
-          } else if (type === "iframe") {
-            element.addEventListener("load", () => {
-              try {
-                if (element.contentWindow) {
-                  element.contentWindow.dispatchEvent(new CustomEvent("__WebGPUInspector", { detail: {
-                    __webgpuInspector: true,
-                    action: "webgpu_inspector_start_inspection" } }));
-                }
-              } catch (e) {
-                // Cross-origin iframe access denied - this is expected
-                // (see note above; per-frame injection still covers it).
-                console.debug("[WebGPU Inspector] Cannot access cross-origin iframe:", e.message);
-              }
-            });
-          }
-          return element;
-        };
-      }
 
       // Wrap requestAnimationFrame so it can keep track of framerates and frame captures.
       // This requires that the page uses requestAnimationFrame to drive the rendering loop.
@@ -522,6 +418,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // Runs one page rAF callback. While the loop is paused, a callback whose
       // tick isn't a stepped frame is held instead (see _setFramePause).
       const runFrameCallback = function (cb, nativeTimestamp) {
+        if (self._gpuWrapper.suspended && !self._captureFrameRequest && !self._frameSampler &&
+            !self._framePaused && !self._framePauseOffset) return cb(nativeTimestamp);
         const timestamp = self._framePauseTimestamp(nativeTimestamp);
         if (timestamp === null) {
           const id = self._framePauseNextId++;
@@ -529,15 +427,14 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           return undefined;
         }
         self._frameStart(timestamp);
-        const result = cb(timestamp);
-        if (result instanceof Promise) {
-          Promise.all([result]).then(() => {
-            self._frameEnd(timestamp);
-          });
-        } else {
-          self._frameEnd(timestamp);
+        let result;
+        try {
+          result = cb(timestamp);
+          return result;
+        } finally {
+          if (result instanceof Promise) result.finally(() => self._frameEnd(timestamp));
+          else self._frameEnd(timestamp);
         }
-        return result;
       };
       this._runFrameCallback = runFrameCallback;
 
@@ -603,7 +500,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           // The devtools panel is requesting the data for a texture.
           const textureId = message.id;
           const mipLevel = message.mipLevel ?? 0;
-          self._requestTexture(textureId, mipLevel);
+          self._requestTexture(textureId, mipLevel, message.captureId);
         } else if (message.action === PanelActions.CompileShader) {
           // The devtools panel is requesting to replace the code of a shader
           // with new code. This is used for live shader editing.
@@ -865,6 +762,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // outranks the page's !important rules.
       const statusHost = _document.createElement("div");
       statusHost.style.cssText = "position: absolute !important; top: 0px !important; left: 0px !important; z-index: 1000000 !important; display: block !important; width: auto !important; height: auto !important; margin: 0px !important; padding: 0px !important; border: none !important; background: none !important; transform: none !important;";
+      this._statusHost = statusHost;
+      this._setSuspended(!this._messagesWanted);
       _document.body.appendChild(statusHost);
       const statusRoot = statusHost.attachShadow ? statusHost.attachShadow({ mode: "open" }) : statusHost;
 
@@ -907,7 +806,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // the automatic capture might not trigger, such as when the page does not use
       // requestAnimationFrame for its rendering loop.
       statusContainer.addEventListener("click", () => {
-        if (self._captureFrameRequest) {
+        if (self._captureFrameRequest && !self._localCaptureActive) {
           self._sendCapturedCommands();
         }
       });
@@ -945,6 +844,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         return;
       }
       this._localCapture = new LocalCaptureStore();
+      this._setSuspended(false);
     }
 
     // Whether a creation stacktrace is recorded for every GPU object. Off by
@@ -970,8 +870,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // Whether every createBindGroup is wrapped in its own validation error scope so
     // a creation error can be attributed to the bind group's id in the panel.
     //
-    // Off by default. Shader modules and pipelines keep per-object scopes (they are
-    // created rarely), but engines commonly create hundreds of bind groups per frame,
+    // Off by default, as are shader/pipeline scopes (validationErrorScopes).
+    // Engines commonly create hundreds of bind groups per frame,
     // and each scope costs two GPU-process commands plus a promise and closure for
     // popErrorScope — measured at ~1.3us of the ~3.3us the inspector added per
     // createBindGroup, and most of the frame-time jitter. Without the scope a bind
@@ -1020,6 +920,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     //   maxTextureSize- cap, in bytes, on each captured texture's pixel data;
     //                   larger textures are skipped (no pixels). Use -1 to
     //                   disable. Defaults to `maxTextureCaptureSize`.
+    //   maxCaptureSize - total bytes of buffer and texture readbacks per capture.
     //   passLabel     - only capture heavy payloads for render/compute passes
     //                   whose label matches this string or RegExp.
     //   passType      - "render" | "compute": only capture payloads for passes
@@ -1055,13 +956,24 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // The local/plugin store can't request a texture later, so capture every
       // sampled texture eagerly.
       this._captureLazySampledTextures = false;
-      this._resetCaptureTextureState();
+      this._resetCaptureTextureState(options.maxCaptureSize);
       this._captureFrameRequest = true;
     }
 
-    _resetCaptureTextureState() {
-      this._captureTextureWrites.clear();
+    _resetCaptureTextureState(maxBytes) {
+      this._captureTextureWrites = new WeakMap();
       this._captureDeferredTextures.clear();
+      this._remainingCaptureBytes = maxBytes >= 0 ? maxBytes : Infinity;
+      this._skippedReadbacks = 0;
+    }
+
+    _reserveCaptureBytes(size) {
+      if (size > this._remainingCaptureBytes) {
+        this._skippedReadbacks++;
+        return false;
+      }
+      this._remainingCaptureBytes -= size;
+      return true;
     }
 
     // Ids of sampled textures whose readback was deferred to the panel (see
@@ -1090,13 +1002,14 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     }
 
     // Record that `texture`'s `mipLevel` has been read back since its last write.
-    _markTextureCaptured(texture, mipLevel) {
+    _markTextureCaptured(texture, mipLevel, encoder) {
       let state = this._captureTextureWrites.get(texture);
       if (!state) {
         state = { written: false, cleanMips: null };
         this._captureTextureWrites.set(texture, state);
       }
-      if (!state.cleanMips) {
+      if (!state.cleanMips || state.encoder.deref() !== encoder) {
+        state.encoder = new WeakRef(encoder);
         state.cleanMips = new Set();
       }
       state.cleanMips.add(mipLevel);
@@ -1111,7 +1024,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // panel's RequestTexture later reads the same data.
     _captureSampledTexture(device, commandEncoder, texture, mipLevel) {
       const state = this._captureTextureWrites.get(texture);
-      if (state?.cleanMips?.has(mipLevel)) {
+      if (state?.cleanMips?.has(mipLevel) && state.encoder.deref() === commandEncoder) {
         return;
       }
       if (this._captureLazySampledTextures && !state?.written && texture.__id > 0 &&
@@ -1141,6 +1054,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       this._localCaptureActive = false;
       this._captureScope = null;
       this._flushLocalCapturedCommands();
+      this._captureTextureWrites = new WeakMap();
     }
 
     // Send accumulated commands to the local store without resetting
@@ -1339,7 +1253,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
 
       const bufferSize = buffer.size;
-      offset = Math.max(0, offset | 0);
+      offset = Math.max(0, Math.floor(offset || 0));
       if (offset >= bufferSize) {
         throw new Error(`offset ${offset} is past the buffer size ${bufferSize}.`);
       }
@@ -1354,14 +1268,12 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
       // copyBufferToBuffer requires 4-byte-aligned source offset and size, so
       // copy from an aligned offset and slice the requested window back out.
-      const alignedOffset = offset & ~3;
+      const alignedOffset = Math.floor(offset / 4) * 4;
       const pad = offset - alignedOffset;
-      const avail = bufferSize - alignedOffset;
-      let copySize = (requested + pad + 3) & ~3;
-      if (copySize > avail) {
-        copySize = avail & ~3;
-      }
+      const copySize = copyRangeSize(buffer, alignedOffset, requested + pad);
       const outSize = Math.max(0, Math.min(requested, copySize - pad));
+      if (outSize < requested) truncated = { byteLength: truncated?.byteLength ?? requested, capturedBytes: outSize };
+      if (!outSize) return { offset, byteLength: 0, base64: "", truncated };
 
       this.disableRecording();
       let readbackBuffer = null;
@@ -1374,7 +1286,10 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         const encoder = device.createCommandEncoder();
         encoder.copyBufferToBuffer(buffer, alignedOffset, readbackBuffer, 0, copySize);
         device.queue.submit([encoder.finish()]);
-        await readbackBuffer.mapAsync(GPUMapMode.READ);
+        const mappedRead = readbackBuffer.mapAsync(GPUMapMode.READ);
+        // Keep observing application calls while the GPU finishes this copy.
+        this.enableRecording();
+        try { await mappedRead; } finally { this.disableRecording(); }
         const mapped = new Uint8Array(readbackBuffer.getMappedRange());
         const bytes = mapped.slice(pad, pad + outSize);
         readbackBuffer.unmap();
@@ -1430,7 +1345,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         throw new Error(`Texture ${textureId} lacks COPY_SRC usage and can't be read back. ` +
           "Textures created while a capture is armed are given COPY_SRC automatically.");
       }
-      const format = texture.format;
+      let format = texture.format;
       const info = TextureFormatInfo[format];
       if (!info || info.isCompressed) {
         throw new Error(`Texture format "${format}" is unsupported for readback (compressed/unknown).`);
@@ -1446,28 +1361,47 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       let h = (typeof opts.height === "number" && opts.height > 0) ? opts.height : (mipH - y);
       w = Math.min(w, mipW - x, maxDim);
       h = Math.min(h, mipH - y, maxDim);
-      const layer = Math.max(0, opts.layer | 0);
-      const texel = info.bytesPerBlock;
+      const layers = texture.dimension === "3d" ? Math.max(1, texture.depthOrArrayLayers >> mipLevel) :
+        texture.depthOrArrayLayers;
+      const layer = Math.max(0, Math.min(opts.layer | 0, layers - 1));
+      if (info.hasDepth) {
+        if (!(texture.usage & GPUTextureUsage.TEXTURE_BINDING)) throw new Error("Cannot sample this depth texture.");
+        format = "r32float";
+      } else if (texture.sampleCount > 1 && !TextureUtils.canResolve(texture)) {
+        throw new Error("Cannot resolve multisampled " + format + " textures.");
+      } else if (info.hasStencil && (x || y || w !== mipW || h !== mipH)) {
+        throw new Error("Stencil readback requires a full mip level.");
+      }
+      const texel = TextureFormatInfo[format].bytesPerBlock;
       const bytesPerRow = (w * texel + 255) & ~0xff; // 256-byte row alignment
       const bufferSize = bytesPerRow * h;
 
       this.disableRecording();
       let readbackBuffer = null;
+      let converted = null;
       try {
         readbackBuffer = device.createBuffer({
           size: Math.max(4, bufferSize),
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
           label: "READ TEXTURE"
         });
-        const aspect = info.hasDepth ? "depth-only" : (info.hasStencil ? "stencil-only" : "all");
         const encoder = device.createCommandEncoder();
+        if (info.hasDepth) {
+          converted = this._getTextureUtils(device).copyDepthTexture(texture, format, encoder, mipLevel);
+        } else if (texture.sampleCount > 1) {
+          converted = this._getTextureUtils(device).copyMultisampledTexture(texture, encoder);
+        }
+        const aspect = info.hasStencil && !converted ? "stencil-only" : "all";
         encoder.copyTextureToBuffer(
-          { texture, mipLevel, origin: { x, y, z: layer }, aspect },
+          { texture: converted ?? texture, mipLevel: converted ? 0 : mipLevel, origin: { x, y, z: layer }, aspect },
           { buffer: readbackBuffer, bytesPerRow, rowsPerImage: h },
           { width: w, height: h, depthOrArrayLayers: 1 }
         );
         device.queue.submit([encoder.finish()]);
-        await readbackBuffer.mapAsync(GPUMapMode.READ);
+        const mappedRead = readbackBuffer.mapAsync(GPUMapMode.READ);
+        // Keep observing application calls while the GPU finishes this copy.
+        this.enableRecording();
+        try { await mappedRead; } finally { this.disableRecording(); }
         const bytes = new Uint8Array(readbackBuffer.getMappedRange()).slice(0, bufferSize);
         readbackBuffer.unmap();
         readbackBuffer.destroy();
@@ -1481,6 +1415,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           base64: encodeBase64(bytes)
         };
       } finally {
+        converted?.destroy();
         if (readbackBuffer) {
           try { readbackBuffer.destroy(); } catch (e) { /* ignore */ }
         }
@@ -1495,16 +1430,23 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       return this._panelConnected || this._localCapture !== null;
     }
 
+    _setSuspended(suspended) {
+      if (this._gpuWrapper) this._gpuWrapper.suspended = suspended;
+      if (this._statusHost) this._statusHost.style.setProperty("display", suspended ? "none" : "block", "important");
+    }
+
     _setPanelConnected(connected) {
       if (connected === this._panelConnected) {
         return;
       }
       this._panelConnected = connected;
+      this._setSuspended(!this._messagesWanted);
       if (connected) {
         this._panelEpoch++;
       } else {
         // Nothing queued is going anywhere.
         this._pendingMessages = [];
+        if (this._framePaused && !this._localCapture) this._setFramePause("resume");
       }
     }
 
@@ -1627,28 +1569,15 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // Called before a GPU method is called, allowing the inspector to modify
     // the arguments or the object before the method is called.
     _preMethodCall(object, method, args) {
-      if (method === "destroy") {
-        if (object === this._device?.deref()) {
-          if (this._pendingMapCount) {
-            this._hasPendingDeviceDestroy = true;
-            return true;
-          }
-        }
-      }
-
       if (method === "requestDevice") {
         // Opportunistically add "timestamp-query" so the capture panel can
         // profile pass durations. Only request it on adapters that expose it —
         // adding an unsupported feature here would make requestDevice reject.
-        if (args.length === 0) {
-          args[0] = {};
-        }
+        args[0] ??= {};
         if (object?.features?.has?.("timestamp-query")) {
-          if (!args[0].requiredFeatures) {
-            args[0].requiredFeatures = ["timestamp-query"];
-          } else if (Array.from(args[0].requiredFeatures).indexOf("timestamp-query") === -1) {
-            args[0].requiredFeatures = [...args[0].requiredFeatures, "timestamp-query"];
-          }
+          const requiredFeatures = Array.from(args[0].requiredFeatures ?? []);
+          if (!requiredFeatures.includes("timestamp-query")) requiredFeatures.push("timestamp-query");
+          args[0] = { ...args[0], requiredFeatures };
           this._timestampQuerySupported = true;
         }
       }
@@ -1661,7 +1590,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         // _objectReplacementMap: this runs on every setPipeline, and a property
         // read is ~1ns against ~15ns for a Map lookup. It is the same record
         // object the map holds, so a live shader edit is visible immediately.
-        const objectRef = args[0].__replacementRef;
+        const objectRef = args[0]?.__replacementRef;
         if (objectRef !== undefined && objectRef.replacement) {
           args[0] = objectRef.replacement;
         }
@@ -1685,27 +1614,25 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         // TRANSIENT_ATTACHMENT can't be combined with any other usage, so
         // those textures are left alone and skipped when capturing.
         if (!(args[0].usage & TEXTURE_USAGE_TRANSIENT_ATTACHMENT)) {
-          args[0].usage |= GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING;
+          args[0] = { ...args[0], usage: args[0].usage | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING };
         }
       }
 
       if (method === "createBuffer") {
         // Add COPY_SRC usage to all buffers so we can capture them
         if (!(args[0].usage & GPUBufferUsage.MAP_READ)) {
-          args[0].usage |= GPUBufferUsage.COPY_SRC;
+          args[0] = { ...args[0], usage: args[0].usage | GPUBufferUsage.COPY_SRC };
         }
       }
 
-      if (method === "createShaderModule" ||
-          method === "createRenderPipeline" ||
-          method === "createComputePipeline" ||
+      if ((this.validationErrorScopes && (method === "createShaderModule" ||
+          method === "createRenderPipeline" || method === "createComputePipeline")) ||
           (method === "createBindGroup" && this._bindGroupErrorScopes)) {
-        if (this._errorChecking > 0) {
-          this._gpuWrapper.disableRecording();
-          object.pushErrorScope("validation");
-          this._gpuWrapper.enableRecording();
-        }
+        object.pushErrorScope("validation");
+        args.__inspectorScope = true;
       }
+      // The native call consumes a one-shot iterable. Keep a copy for routing.
+      if (method === "submit" && args[0] && !Array.isArray(args[0])) args[0] = Array.from(args[0]);
 
       if (method === "beginRenderPass" || method === "beginComputePass") {
         if (this._captureTimestamps && this._captureFrameRequest) {
@@ -1744,11 +1671,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       // the usage flags of any textures created from canvases.
       if (method === "configure" && (object instanceof GPUCanvasContext)) {
         const descriptor = args[0];
-        if (descriptor.usage) {
-          descriptor.usage |= GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC;
-        } else {
-          descriptor.usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC;
-        }
+        args[0] = { ...descriptor, usage: (descriptor.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) |
+          GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC };
         // Keep tabs on the device that the context was initialized with.
         Object.defineProperty(object, "__device", { value: descriptor.device, enumerable: false, writable: true });
       }
@@ -1807,6 +1731,10 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         // otherwise it will be black. Store the value in the command buffer so we can
         // see it from the submit function.
         Object.defineProperty(result, "__rendersToCanvas", { value: object.__rendersToCanvas, enumerable: false, writable: true });
+        if (object.__captureWork) {
+          Object.defineProperty(result, "__captureWork", { value: object.__captureWork, writable: true });
+          object.__captureWork = null;
+        }
         // Timed passes are read back when this command buffer is submitted.
         if (object.__timestampPasses) {
           Object.defineProperty(result, "__timestampPasses", { value: object.__timestampPasses, enumerable: false, writable: true });
@@ -1823,122 +1751,64 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         }
         this._noteSubmit();
         this.disableRecording();
+        try {
+          if (this._captureId) this._announceCapture();
+          const timestampReadback = this._queueTimestampReadback(object, args[0]);
 
-        const timestampReadback = this._queueTimestampReadback(object, args[0]);
-
-        const self = this;
-
-        if (this._captureTextureRequest.size > 0) {
-          const commandBuffers = args[0];
-          let rendersToCanvas = false;
-          for (const commandBuffer of commandBuffers) {
-            rendersToCanvas |= !!commandBuffer.__rendersToCanvas;
-          }
-          this._captureTextureRequest.forEach((tex, textureId) => {
-            const id = textureId;
-            const mipLevel = tex?.mipLevel ?? 0;
-            if (id > 0 || rendersToCanvas) {
-              const texture = tex?.texture || self._trackedObjects.get(id)?.deref();
-              if (mipLevel === -1) {
-                const mipLevelCount = texture.mipLevelCount ?? 1;
-                const baseMipLevel = 0;
-                for (let mipLevel = baseMipLevel; mipLevel < mipLevelCount; ++mipLevel) {
-                  self._captureTextureBuffer(object.__device, null, texture, undefined, mipLevel);
-                }
-              } else {
-                self._captureTextureBuffer(object.__device, null, texture, undefined, mipLevel);
-              }
-              self._captureTextureRequest.delete(id);
-            }
-          });
-        }
-
-        // Only wait on the GPU when this submit actually has readbacks or temp objects to
-        // collect. That is the exception: most submits happen with no capture in flight, and
-        // onSubmittedWorkDone costs a GPU-process round trip plus a promise and closure per
-        // call, on every submit of every frame. Hand the arrays off rather than copying them
-        // so the common path allocates nothing.
-        const hasWork = this._captureTempBuffers.length > 0 ||
-          this._captureTexturedBuffers.length > 0 ||
-          this._toDestroy.length > 0 ||
-          timestampReadback !== null;
-
-        if (hasWork) {
-          const captureBuffers = this._captureTempBuffers;
-          this._captureTempBuffers = [];
-
-          const captureTextures = this._captureTexturedBuffers;
-          this._captureTexturedBuffers = [];
-          this._captureTextureKeys?.clear();
-
-          const toDestroy = this._toDestroy;
-          this._toDestroy = [];
-
-          const pendingCount = captureBuffers.length + captureTextures.length + (timestampReadback ? 1 : 0);
-          this._pendingMapCount += pendingCount;
-
-          object.onSubmittedWorkDone().then(() => {
-            self.disableRecording();
-
-            if (timestampReadback) {
-              self._sendTimestampBuffer(timestampReadback);
-            }
-
-            if (captureBuffers.length) {
-              self._sendCapturedBuffers(captureBuffers);
-            }
-            if (captureTextures.length) {
-              self._sendCaptureTextureBuffers(captureTextures);
-            }
-            for (const obj of toDestroy) {
-              obj.destroy();
-            }
-            self.enableRecording();
-          }, (error) => {
-            // No readback will run (e.g. device lost); release the pending count so
-            // saveCaptureData and a deferred device.destroy() don't wait on it.
-            console.error(error);
-            for (let i = 0; i < pendingCount; ++i) {
-              self._pendingMapFinished();
-            }
-          });
-        }
-
-        this.enableRecording();
-      }
-
-      if (method === "createShaderModule" ||
-          method === "createRenderPipeline" ||
-          method === "createComputePipeline" ||
-          (method === "createBindGroup" && this._bindGroupErrorScopes)) {
-        if (this._errorChecking > 0) {
-          this.disableRecording();
           const self = this;
-          object.popErrorScope().then((error) => {
-            if (error) {
-              console.error(error.message);
-              const id = result?.__id ?? 0;
-              self._postMessage({ "action": Actions.ValidationError, id, "message": error.message, stacktrace });
+
+          if (this._captureTextureRequest.size > 0) {
+            const commandBuffers = args[0];
+            let rendersToCanvas = false;
+            for (const commandBuffer of commandBuffers) {
+              rendersToCanvas |= !!commandBuffer.__rendersToCanvas;
             }
-          });
+            this._captureTextureRequest.forEach((tex, textureId) => {
+              const id = textureId;
+              const mipLevel = tex?.mipLevel ?? 0;
+              if (id > 0 || rendersToCanvas) {
+                const texture = tex?.texture || self._trackedObjects.get(id)?.deref();
+                if (!texture || texture.__destroyed) {
+                  self._captureTextureRequest.delete(id);
+                  self._postMessage({ action: Actions.CaptureReadFailed, captureId: tex.captureId,
+                    id, mipLevel, count: 0, chunkCount: 0 });
+                  return;
+                }
+                if (mipLevel === -1) {
+                  const mipLevelCount = texture.mipLevelCount ?? 1;
+                  const baseMipLevel = 0;
+                  for (let mipLevel = baseMipLevel; mipLevel < mipLevelCount; ++mipLevel) {
+                    self._captureTextureBuffer(object.__device, null, texture, undefined, mipLevel, tex.captureId);
+                  }
+                } else {
+                  self._captureTextureBuffer(object.__device, null, texture, undefined, mipLevel, tex.captureId);
+                }
+                self._captureTextureRequest.delete(id);
+              }
+            });
+          }
+
+          for (const commandBuffer of args[0]) {
+            const work = commandBuffer.__captureWork;
+            if (work) {
+              commandBuffer.__captureWork = null;
+              this._submitCaptureWork(work);
+            }
+          }
+          if (timestampReadback) {
+            this._pendingMapCount++;
+            this._sendTimestampBuffer(timestampReadback);
+          }
+        } finally {
           this.enableRecording();
         }
       }
 
-      if (method === "end") {
-        /*if (this._errorChecking > 0) {
-          const device = object.__device;
-          if (device) {
-            this.disableRecording();
-            device.popErrorScope().then((error) => {
-              if (error) {
-                console.error(error.message);
-                self._postMessage({ "action": Actions.ValidationError, "message": error.message, stacktrace });
-              }
-            });
-            this.enableRecording();
-          }
-        }*/
+      if (args.__inspectorScope) {
+        object.popErrorScope().then(error => {
+          if (error) this._postMessage({ action: Actions.ValidationError, id: result?.__id ?? 0,
+            message: error.message, stacktrace });
+        }).catch(console.error);
       }
 
       let id = undefined;
@@ -1996,7 +1866,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         }
 
         if (method === "createShaderModule" ||
-            method === "createRenderPipeline") {
+            method === "createRenderPipeline" || method === "createComputePipeline") {
           Object.defineProperty(result, "__descriptor", { value: args[0], enumerable: false, writable: true });
           Object.defineProperty(result, "__device", { value: object, enumerable: false, writable: true });
           this._trackReplaceableObject(result);
@@ -2005,43 +1875,19 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           Object.defineProperty(result, "__device", { value: object, enumerable: false, writable: true });
         } else if (method === "getCurrentTexture") {
           result.__context = object;
+          result.__device = object.__device;
           this._trackObject(result.__id, result);
-          result.label = "CanvasTexture";
         } else if (method === "createTexture") {
           this._trackObject(result.__id, result);
         } else if (method === "createView" && !id) {
           this._trackObject(result.__id, result);
           Object.defineProperty(result, "__texture", { value: object, enumerable: false, writable: true });
-          if (result.__id < 0) {
-            result.label = "CanvasTextureView";
-          }
         } else if (method === "createBuffer") {
+          Object.defineProperty(result, "__device", { value: object });
           this._trackObject(result.__id, result);
         } else if (method === "createBindGroup") {
-          this._trackObject(result.__id, result);
           Object.defineProperty(result, "__descriptor", { value: args[0], enumerable: false, writable: true });
           this._trackReplaceableObject(result);
-          // A bind group is immutable, so which of its entries are canvas texture
-          // views is decided here, once. setBindGroup runs thousands of times a
-          // frame and used to walk every entry of the descriptor each time to find
-          // them; now it reads one property, and only bind groups that reference a
-          // canvas texture carry a list to check.
-          const canvasViews = this._canvasTextureViewsOf(args[0]);
-          if (canvasViews !== null) {
-            Object.defineProperty(result, "__canvasViews", { value: canvasViews, enumerable: false, writable: true });
-          }
-        } else if (method === "setBindGroup") {
-          const canvasViews = args[1].__canvasViews;
-          if (canvasViews !== undefined) {
-            for (let i = 0; i < canvasViews.length; ++i) {
-              const texture = canvasViews[i].__texture;
-              if (texture.__frameIndex < this._frameIndex) {
-                const message = `A BindGroup(${object.__id}) with an expired canvas texture is being used.`;
-                this._postMessage({ "action": Actions.ValidationError, id: 0, message, stacktrace });
-                break;
-              }
-            }
-          }
         }
       }
 
@@ -2082,7 +1928,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       if (!commandEncoder.__timestampPasses) {
         Object.defineProperty(commandEncoder, "__timestampPasses", { value: [], enumerable: false, writable: true });
       }
-      commandEncoder.__timestampPasses.push({ commandId, index, serial: this._captureSerial });
+      commandEncoder.__timestampPasses.push({ commandId, index, serial: this._captureSerial, captureId: this._captureId });
     }
 
     // Copy a finished pass's timestamps into its slot, before the page can reuse its
@@ -2160,26 +2006,6 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       return { buffer, passes };
     }
 
-    // The canvas texture views a bind group descriptor references (a view of a
-    // getCurrentTexture() texture has a negative id), or null when there are none.
-    _canvasTextureViewsOf(descriptor) {
-      const entries = descriptor?.entries;
-      if (!entries) {
-        return null;
-      }
-      let views = null;
-      for (const entry of entries) {
-        const resource = entry?.resource;
-        if (resource instanceof GPUTextureView && resource.__id < 0) {
-          if (views === null) {
-            views = [];
-          }
-          views.push(resource);
-        }
-      }
-      return views;
-    }
-
     // Called when an async GPU method promise is created, allowing the inspector to wrap the result.
     _onAsyncPromise(object, method, args, id, stacktrace) {
       switch (method) {
@@ -2212,6 +2038,11 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         this._wrapObject(result, id);
         if (method === "createRenderPipelineAsync" || method === "createComputePipelineAsync") {
           this._retainPipelineReferences(result, args[0]);
+          Object.defineProperties(result, {
+            __descriptor: { value: args[0], writable: true },
+            __device: { value: object, writable: true }
+          });
+          this._trackReplaceableObject(result);
         }
         this._postMessage({ action: Actions.ResolveAsyncObject, id: result.__id });
       }
@@ -2304,13 +2135,13 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
         args ??= [];
         this._wrapObject(device, id);
-        const descriptor = args[0] ?? {};
+        const descriptor = { ...args[0] };
         const deviceId = device.__id;
         const adapterId = adapter?.__id ?? 0;
         descriptor["features"] = this._gpuToArray(device.features);
         descriptor["limits"] = this._gpuToObject(device.limits);
         this._trackObject(deviceId, device);
-        this._sendAddObjectMessage(id, adapterId, "Device", JSON.stringify(descriptor), stacktrace);
+        this._sendAddObjectMessage(deviceId, adapterId, "Device", JSON.stringify(descriptor), stacktrace);
         Object.defineProperty(device, "__adapter", { value: adapter, enumerable: false, writable: true });
 
         //this._device = device;
@@ -2402,6 +2233,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         return false;
       }
 
+      objectMap.editVersion = (objectMap.editVersion ?? 0) + 1;
       objectMap.replacement = null;
 
       // Any pipelines that used this shader need to be reverted as well.
@@ -2445,6 +2277,13 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           }
         }
       }
+      this._gpuWrapper.replacementsActive = false;
+      for (const ref of this._objectReplacementMap.values()) {
+        if (ref.replacement) {
+          this._gpuWrapper.replacementsActive = true;
+          break;
+        }
+      }
       return true;
     }
 
@@ -2461,130 +2300,71 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       if (!shader) {
         return null;
       }
-      const checks = [];
-      let pipelines = 0;
-
+      const version = objectMap.editVersion = (objectMap.editVersion ?? 0) + 1;
       const device = shader.__device;
-      const descriptor = this._duplicateObject(shader.__descriptor);
-      descriptor.code = code;
-
-      this.disableRecording();
-      this._errorChecking--;
+      const changes = new Map();
+      const errors = [];
+      // Keep the scope synchronous. Page calls made while validation is pending
+      // must still reach the page's own error scopes.
       device.pushErrorScope("validation");
-      Object.defineProperty(descriptor, "__replacement", { value: shaderId, enumerable: false, writable: true });
-      const newShaderModule = device.createShaderModule(descriptor);
-      const self = this;
-      checks.push(device.popErrorScope().then((error) => {
-        if (error) {
-          console.error(error.message);
-          const id = shaderId ?? 0;
-          self._postMessage({ "action": Actions.ValidationError, id, "message": error.message });
-          return error.message;
+      this.disableRecording();
+      let pipelines = 0;
+      let validation;
+      try {
+        const module = device.createShaderModule({ ...shader.__descriptor, code });
+        changes.set(objectMap, module);
+        const groups = [];
+        for (const ref of this._objectReplacementMap.values()) {
+          const object = ref.object.deref();
+          if (object instanceof GPUBindGroup) {
+            groups.push([ref, object]);
+            continue;
+          }
+          if (!(object instanceof GPURenderPipeline || object instanceof GPUComputePipeline)) continue;
+          const desc = object.__descriptor;
+          const stages = ["vertex", "fragment", "compute"];
+          if (!stages.some(stage => desc[stage]?.module === shader)) continue;
+          const replacement = { ...desc };
+          for (const stage of stages) {
+            const source = desc[stage]?.module;
+            if (source) replacement[stage] = { ...desc[stage], module:
+              source === shader ? module : source.__replacementRef?.replacement ?? source };
+          }
+          changes.set(ref, object instanceof GPURenderPipeline ?
+            device.createRenderPipeline(replacement) : device.createComputePipeline(replacement));
+          pipelines++;
         }
-        return null;
-      }));
-      this._errorChecking++;
-      this.enableRecording();
-
-      objectMap.replacement = newShaderModule;
-      // From now on setPipeline/setBindGroup must check for replacements even
-      // outside a capture (see CallKind.SetPipeline in gpu_object_wrapper.js).
-      this._gpuWrapper.replacementsActive = true;
-
-      // Create replacements for any RenderPipeline that uses shaderId
-      for (const objectRef of this._objectReplacementMap.values()) {
-        const object = objectRef.object.deref();
-        const isRenderPipeline = object instanceof GPURenderPipeline;
-        const isComputePipeline = object instanceof GPUComputePipeline;
-        if (isRenderPipeline || isComputePipeline) {
-          const descriptor = object.__descriptor;
-
-          let found = false;
-          let newDescriptor = null;
-          let vertexModule = null;
-          let fragmentModule = null;
-          let computeModule = 0;
-
-          if (descriptor.vertex?.module === shader) {
-            vertexModule = shader;
-            if (!newDescriptor) {
-              newDescriptor = this._duplicateObject(descriptor);
-            }
-            found = true;
-            newDescriptor.vertex.module = newShaderModule;
-          }
-          if (descriptor.fragment?.module === shader) {
-            fragmentModule = shader;
-            if (!newDescriptor) {
-              newDescriptor = this._duplicateObject(descriptor);
-            }
-            found = true;
-            newDescriptor.fragment.module = newShaderModule;
-          }
-          if (descriptor.compute?.module === shader) {
-            computeModule = shader;
-            if (!newDescriptor) {
-              newDescriptor = this._duplicateObject(descriptor);
-            }
-            found = true;
-            newDescriptor.compute.module = newShaderModule;
-          }
-
-          if (found) {
-            this.disableRecording();
-            this._errorChecking--;
-            Object.defineProperty(newDescriptor, "__replacement", { value: objectRef.id, enumerable: false, writable: true });
-            device.pushErrorScope("validation");
-            const newPipeline = isRenderPipeline ?
-                device.createRenderPipeline(newDescriptor) :
-                device.createComputePipeline(newDescriptor);
-            const self = this;
-            checks.push(device.popErrorScope().then((error) => {
-              if (error) {
-                console.error(error.message);
-                const id = objectRef.id ?? 0;
-                self._postMessage({ "action": Actions.ValidationError, id, "message": error.message });
-                return error.message;
-              }
-              return null;
-            }));
-            this._errorChecking++;
-            this.enableRecording();
-
-            objectRef.replacement = newPipeline;
-            pipelines++;
-
-            // If any BindGroup was created with a BindGroupLayout from pipeline.getBindGroupLayout(#),
-            // We need to recreate those as well.
-            for (const bindGroupRef of this._objectReplacementMap.values()) {
-              const bindGroup = bindGroupRef.object.deref();
-              if (bindGroup instanceof GPUBindGroup) {
-                const descriptor = bindGroup.__descriptor;
-                let layout = descriptor.layout;
-                if (layout instanceof GPUBindGroupLayout) {
-                  const parentPipeline = layout.__pipeline;
-                  const bindGroupIndex = layout.__bindGroupIndex;
-                  if (parentPipeline === object) {
-                    layout = objectRef.replacement.getBindGroupLayout(bindGroupIndex);
-                    const newBindGroupDescriptor = this._duplicateObject(descriptor);
-                    newBindGroupDescriptor.layout = layout;
-                    this.disableRecording();
-                    Object.defineProperty(newBindGroupDescriptor, "__replacement", { value: bindGroupRef.id, enumerable: false, writable: true });
-                    const newBindGroup = device.createBindGroup(newBindGroupDescriptor);
-                    this.enableRecording();
-                    bindGroupRef.replacement = newBindGroup;
-                  }
-                }
-              }
-            }
+        for (const [ref, group] of groups) {
+          const desc = group.__descriptor;
+          const pipeline = changes.get(desc.layout?.__pipeline?.__replacementRef);
+          if (pipeline) {
+            const layout = pipeline.getBindGroupLayout(desc.layout.__bindGroupIndex);
+            changes.set(ref, device.createBindGroup({ ...desc, layout }));
           }
         }
+      } catch (error) {
+        errors.push(error.message);
+      } finally {
+        try { validation = device.popErrorScope(); } finally { this.enableRecording(); }
       }
-      return Promise.all(checks).then((errors) => ({ errors: errors.filter((e) => e), pipelines }));
+      return validation.catch(error => error).then(error => {
+        if (error) errors.push(error.message);
+        if (version !== objectMap.editVersion) return { errors, pipelines: 0 };
+        if (errors.length) {
+          for (const message of errors) this._postMessage({ action: Actions.ValidationError, id: shaderId, message });
+          return { errors, pipelines: 0 };
+        }
+        for (const [ref, replacement] of changes) {
+          Object.defineProperty(replacement, "__id", { value: ref.id });
+          ref.replacement = replacement;
+        }
+        this._gpuWrapper.replacementsActive = true;
+        return { errors, pipelines };
+      });
     }
 
     // The devtools panel has requested a texture to be captured.
-    _requestTexture(textureId, mipLevel) {
+    _requestTexture(textureId, mipLevel, captureId) {
       // Panel requests are broadcast to the page and every worker; only the context that
       // owns the texture answers. (A canvas texture id is not in _trackedObjects, so
       // without this every context with a canvas would answer.)
@@ -2593,34 +2373,18 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
       mipLevel = parseInt(mipLevel || 0) || 0;
       if (textureId < 0) {
-        this._captureTextureRequest.set(textureId, null);
+        this._captureTextureRequest.set(textureId, { captureId, mipLevel });
       } else {
         const ref = this._trackedObjects.get(textureId);
         const texture = ref?.deref();
         if (texture instanceof GPUTexture) {
           if (texture.__device) {
-            this._captureTextureBuffer(texture.__device, null, texture, undefined, mipLevel);
-            const captureTextures = [...this._captureTexturedBuffers];
-            this._captureTexturedBuffers.length = 0;
-            this._captureTextureKeys?.clear();
-            const toDestroy = [...this._toDestroy];
-            this._toDestroy.length = 0;
-
-            if (captureTextures.length) {
-              this._pendingMapCount += captureTextures.length;
-              const self = this;
-              texture.__device.queue.onSubmittedWorkDone().then(() => {
-                self.disableRecording();
-                self._sendCaptureTextureBuffers(captureTextures);
-                for (const obj of toDestroy) {
-                  obj.destroy();
-                }
-                self.enableRecording();
-              });
-              return;
-            }
+            this._captureTextureBuffer(texture.__device, null, texture, undefined, mipLevel, captureId);
+            return;
           }
-          this._captureTextureRequest.set(textureId, { texture, mipLevel });
+          this._captureTextureRequest.set(textureId, { texture, mipLevel, captureId });
+        } else {
+          this._postMessage({ action: Actions.CaptureReadFailed, captureId, id: textureId, mipLevel, count: 0, chunkCount: 0 });
         }
       }
     }
@@ -2636,6 +2400,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     }
 
     _scheduleStatusFlush() {
+      if (this._gpuWrapper?.suspended) return;
       if (this._statusFlushScheduled) {
         return;
       }
@@ -2670,9 +2435,6 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
       let status = "";
 
-      if (this._captureTexturedBuffers.length > 0) {
-        status += `Texture: ${this._captureTexturedBuffers.length} `;
-      }
 
       if (this._mappedTextureBufferCount > 0) {
         status += `Pending Texture Reads: ${this._mappedTextureBufferCount} `;
@@ -2975,8 +2737,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
     // Begin capturing frame data based on the settings passed in _captureData from the devtools panel.
     _initCaptureData() {
+      if (this._captureFrameRequest) return;
       if (this._captureData.frame < 0 || this._gpuFrameIndex >= this._captureData.frame) {
-        this._captureMaxBufferSize = this._captureData.maxBufferSize || maxBufferCaptureSize;
+        this._captureMaxBufferSize = this._captureData.maxBufferSize ?? maxBufferCaptureSize;
         // Devtools-panel captures keep full-resolution textures by default (the
         // texture viewer needs them); only cap if the panel explicitly asks.
         this._captureMaxTextureSize = (typeof this._captureData.maxTextureSize === "number")
@@ -3001,7 +2764,11 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         // Only the devtools panel can load a texture later (RequestTexture), so only
         // it may defer static sampled textures. Older panels don't send the flag.
         this._captureLazySampledTextures = !!this._captureData.lazySampledTextures;
-        this._resetCaptureTextureState();
+        this._captureScope = _buildCaptureScope(this._captureData);
+        const requestId = this._captureData.requestId ?? ++this._nextRequestId;
+        this._captureId = requestId + "/" + _contextIndex;
+        this._resetCaptureTextureState(this._captureData.maxCaptureSize);
+        this._announcedCapture = false;
         this._captureData = null;
         this._resetCommandIds();
         this._updateStatusMessage();
@@ -3061,7 +2828,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         this._initCaptureData();
       }
 
-      if (this._captureFrameCount <= 0) {
+      if (!this._localCaptureActive && this._captureFrameCount <= 0) {
         this._commandDataCount = 0;
         this._captureFrameCommands.length = 0;
         this._frameRenderPassCount = 0;
@@ -3100,12 +2867,28 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     }
 
     // Send all captured frame commands to the devtools panel.
+    _announceCapture() {
+      if (!this._captureId || this._announcedCapture) return;
+      this._announcedCapture = true;
+      this._postMessage({ action: Actions.CaptureStarted, captureId: this._captureId,
+        captureTimestamps: this._captureTimestamps });
+    }
+
     _sendCapturedCommands() {
+      // A forced flush (HUD click or device destruction) can arrive mid-frame.
+      if (this._localCaptureActive) return;
+      if (this._captureFrameCommands.length) {
+        this._frameCaptureCommands.push(this._captureFrameCommands);
+        this._captureFrameCommands = [];
+      }
+      this._captureFrameCount = 0;
+      this._announceCapture();
       const maxFrameCount = 2000;
       const commands = this._takeFrameCaptureCommands();
 
       const batches = Math.ceil(commands.length / maxFrameCount);
-      this._postMessage({ "action": Actions.CaptureFrameResults, "frame": this._frameIndex, "serial": this._captureSerial, "count": commands.length, "batches": batches,
+      this._postMessage({ action: Actions.CaptureFrameResults, frame: this._frameIndex, serial: this._captureSerial,
+        captureId: this._captureId, skippedReadbacks: this._skippedReadbacks, count: commands.length, batches,
         "frameStarts": this._frameCaptureStarts,
         "deferredTextures": this._takeDeferredTextures() });
 
@@ -3114,7 +2897,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         const batch = this._encodeCommandBatch(commands.slice(i, i + length));
         this._postMessage({
             "action": Actions.CaptureFrameCommands,
-            "frame": this._frameIndex - 1,
+            frame: this._frameIndex, captureId: this._captureId,
             "commands": batch.commands,
             "stacktraces": batch.stacktraces,
             "index": i,
@@ -3122,6 +2905,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           });
       }
 
+      this._captureId = null;
+      this._captureScope = null;
+      this._captureTextureWrites = new WeakMap();
       this._resetCommandIds();
       this._captureFrameRequest = false;
       this._gpuWrapper.recordCommandStacktraces = false;
@@ -3203,7 +2989,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
 
       // If we're capturing frames, and some commands have been recorded, send them to the devtools panel.
-      if (this._captureFrameCommands.length) {
+      if (!this._localCaptureActive && this._captureFrameCommands.length) {
         this._frameCaptureCommands.push(this._captureFrameCommands);
         this._captureFrameCommands = [];
         this._captureFrameCount--;
@@ -3286,27 +3072,6 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       const ref = { id: object.__id, object: new WeakRef(object), replacement: null };
       this._objectReplacementMap.set(object.__id, ref);
       Object.defineProperty(object, "__replacementRef", { value: ref, enumerable: false, writable: true });
-    }
-
-    _wrapCanvas(canvas) {
-      if (canvas.__id) {
-        return;
-      }
-
-      Object.defineProperty(canvas, "__id", { value: this.getNextId(canvas), enumerable: false, writable: true });
-      this._trackObject(canvas.__id, canvas);
-
-      const self = this;
-      const __getContext = canvas.getContext;
-
-      canvas.getContext = function (a1, a2) {
-        const result = __getContext.call(canvas, a1, a2);
-        if (result instanceof GPUCanvasContext) {
-          self._wrapObject(result);
-          self._trackObject(result.__id, result);
-        }
-        return result;
-      };
     }
 
     _wrapObject(object, id) {
@@ -3506,29 +3271,6 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       this._postMessage({ "action": Actions.AddObject, id, parent, type, descriptor, stacktrace, pending });
     }
 
-    _destroyDevice() {
-      this._device.deref()?.destroy();
-      /*if (this._captureFrameCommands.length) {
-        this._sendCapturedCommands();
-      }
-      this._device = null;
-      const id = object.__id;
-        object.__destroyed = true;
-        // Don't remove canvas textures from the tracked objects, which have negative id's.
-        // These are frequently created and destroyed via getCurrentTexture.
-        if (id > 0) {
-          this._trackedObjects.delete(id);
-          this._objectReplacementMap.delete(id);
-        }
-        if (object instanceof GPUBindGroup) {
-          this._bindGroupCount--;
-        }
-        if (id >= 0) {
-          this._captureTextureRequest.delete(id);
-          this._postMessage({ "action": Actions.DeleteObject, id });
-        }*/
-    }
-
     _recordCommand(object, method, result, args, stacktrace) {
       const parent = object?.__id ?? 0;
       if (method === "destroy") {
@@ -3585,6 +3327,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         if (result && this._messagesWanted &&
             (this._captureFrameRequest || !this._sameCanvasTexture(object, result))) {
           const info = {
+            label: result.label || "CanvasTexture",
             size: [result.width, result.height, result.depthOrArrayLayers],
             mipLevelCount: result.mipLevelCount,
             sampleCount: result.sampleCount,
@@ -3625,6 +3368,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       } else if (method === "createView") {
         const id = result.__id;
         result.__texture = object;
+        if (args[0]?.baseMipLevel) result.__baseMipLevel = args[0].baseMipLevel;
         const descriptor = this._stringifyDescriptor(args[0]);
         // A view of a canvas texture also reuses one id every frame; as above, report it
         // only when its descriptor (or the panel) changed, or during a capture.
@@ -3644,7 +3388,6 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       } else if (method === "createBindGroup") {
         this._bindGroupCount++;
         const id = result.__id;
-        result.__descriptor = args[0];
         this._sendAddObjectMessage(id, parent, "BindGroup", this._stringifyDescriptor(args[0]), stacktrace);
       } else if (method === "createBindGroupLayout") {
         const id = result.__id;
@@ -3673,10 +3416,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         result.__device = object;
       } else if (result instanceof GPURenderBundle) {
         const id = result.__id;
-        const desc = object.__descriptor;
-        desc.commands = result._commands;
+        const desc = { ...object.__descriptor, commands: result._commands };
         this._sendAddObjectMessage(id, parent, "RenderBundle", this._stringifyDescriptor(desc), stacktrace);
-        delete desc.commands;
       }
 
       if (this._captureFrameRequest) {
@@ -3716,7 +3457,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
               const dynamicOffsetsDataLength = a[4];
               // If dynamicOffsetsDataLength is 0, then there are no dynamic offsets.
               if (dynamicOffsetsDataLength > 0) {
-                const dynamicOffsetsSubData = new Uint32Array(dynamicOffsetsData.buffer, dynamicOffsetsDataStart * 4, dynamicOffsetsDataLength);
+                const dynamicOffsetsSubData = dynamicOffsetsData.subarray(dynamicOffsetsDataStart, dynamicOffsetsDataStart + dynamicOffsetsDataLength);
                 newArgs.push(dynamicOffsetsSubData);
               }
             } else {
@@ -3733,27 +3474,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         // need to be computed once per bind group. Cache the plan on the bind group.
         const plan = this._getBindGroupCapturePlan(bindGroup);
         if (plan) {
-          // Reorder dynamic offsets by binding number once, instead of per-iteration
-          // Map/sort/Uint32Array allocations.
-          let mappedDynamicOffsets = null;
-          if (plan.dynOffsetRemap !== null && dynamicOffsets) {
-            const remap = plan.dynOffsetRemap;
-            mappedDynamicOffsets = new Uint32Array(remap.length);
-            for (let i = 0; i < remap.length; i++) {
-              mappedDynamicOffsets[i] = dynamicOffsets[remap[i]];
-            }
-          }
-
-          const bufferEntries = plan.bufferEntries;
-          let dynIdx = 0;
-          for (let i = 0; i < bufferEntries.length; i++) {
-            const be = bufferEntries[i];
-            // Always consume the dynamic offset for this entry, even if the cap
-            // or scope filter drops the capture, so later entries stay aligned.
-            let offset = be.baseOffset;
-            if (be.hasDynamicOffset && mappedDynamicOffsets) {
-              offset = mappedDynamicOffsets[dynIdx++];
-            }
+          for (const be of plan.bufferEntries) {
+            const offset = bindingOffset(be.baseOffset, be.dynamicIndex, dynamicOffsets);
             this._queueCaptureBuffer(object, commandId, be.entryIndex, be.buffer, offset, be.size);
           }
 
@@ -3773,33 +3495,12 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
             }
           }
 
-          if (bufferEntries.length > 0 || textureViewEntries.length > 0) {
+          if (plan.bufferEntries.length > 0 || textureViewEntries.length > 0) {
             this._updateStatusMessage();
           }
         }
       } else if (method === "writeBuffer") {
-        newArgs = [];
-        const buffer = a[0];
-        const bufferOffset = a[1];
-        newArgs.push(buffer);
-        newArgs.push(bufferOffset);
-        let data = a[2];
-        if (a.length > 3) {
-          const offset = a[3] ?? 0;
-         const size = a[4];
-          const buffer = this._isArrayBuffer(data) ? data : data.buffer;
-          if (!buffer) {
-            // It's a []<number>
-          } else if (size > 0) {
-            data = new Uint8Array(buffer, offset, size);
-          } else if (offset > 0) {
-            data = new Uint8Array(buffer, offset);
-          }
-        }
-        // We can't push the actual data to the inspector server, it would be too much data.
-        // Instead, we push a description of the data. If we actually want the data, we should
-        // push it separately in chunks as an ID'd data block, and then reference that ID here.
-        newArgs.push(data);
+        newArgs = [a[0], a[1], writeBufferBytes(a[2], a[3], a[4])];
       } else {
         newArgs = a;
       }
@@ -3816,7 +3517,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         stacktrace
       });
 
-      if (method === "setVertexBuffer") {
+      if (method === "setVertexBuffer" && args[1]) {
         const slot = args[0];
         const buffer = args[1];
         const offset = args[2] ?? 0;
@@ -3904,9 +3605,10 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         if (captureThisPass && renderPassTextures?.length > 0) {
           const passIdBase = this._frameRenderPassCount * maxColorAttachments;
           for (let i = 0; i < renderPassTextures.length; i += 2) {
-            const texture = renderPassTextures[i].__texture;
+            const texture = renderPassTextures[i]?.__texture;
             if (texture) {
-              this._captureTextureBuffer(commandEncoder?.__device, commandEncoder, texture, passIdBase + renderPassTextures[i + 1]);
+              this._captureTextureBuffer(commandEncoder?.__device, commandEncoder, texture,
+                passIdBase + renderPassTextures[i + 1], renderPassTextures[i].__baseMipLevel);
             }
           }
         }
@@ -3917,7 +3619,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
             const texture = captureTextureView.__texture;
             if (texture) {
               // Just capture the first mip level of the view for now.
-              const mipLevel = captureTextureView.baseMipLevel ?? 0;
+              const mipLevel = captureTextureView.__baseMipLevel ?? 0;
               this._captureSampledTexture(commandEncoder?.__device, commandEncoder, texture, mipLevel);
             }
           }
@@ -3932,72 +3634,101 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
     _pendingMapFinished() {
       this._pendingMapCount--;
-      if (this._pendingMapCount === 0) {
-        if (this._hasPendingDeviceDestroy) {
-          this._hasPendingDeviceDestroy = false;
-          this._destroyDevice();
-        }
+    }
+
+    // Only the encoder and its finished command buffer own unsent work.
+    // An abandoned encoder cannot pin staging resources through the inspector.
+    _captureWork(encoder) {
+      if (!encoder.__captureWork) {
+        Object.defineProperty(encoder, "__captureWork", { writable: true, value: {
+          captureId: this._captureId, buffers: [], textures: [], temporary: [], keys: new Set()
+        } });
+      }
+      return encoder.__captureWork;
+    }
+
+    _submitCaptureWork({ captureId, buffers, textures, temporary }) {
+      for (const resource of temporary) resource.destroy();
+      this._pendingMapCount += buffers.length + textures.length;
+      this._mappedBufferCount += buffers.length;
+      this._mappedTextureBufferCount += textures.length;
+      const queue = this._readbacks ??= [];
+      let bufferCount = 0;
+      let bufferChunks = 0;
+      for (const pool of buffers) {
+        const count = pool.ranges.length / 5;
+        const chunkCount = Math.ceil(pool.tempBuffer.size / maxDataChunkSize);
+        bufferCount += count;
+        bufferChunks += chunkCount;
+        queue.push({ ...pool, captureId, count, chunkCount });
+      }
+      if (buffers.length) {
+        this._postMessage({ action: Actions.CaptureBuffers, count: bufferCount, chunkCount: bufferChunks, captureId });
+      }
+      let textureChunks = 0;
+      for (const texture of textures) {
+        const chunkCount = Math.ceil(texture.payloadSize / maxDataChunkSize);
+        textureChunks += chunkCount;
+        queue.push({ ...texture, captureId, count: 1, chunkCount });
+      }
+      if (textures.length) {
+        this._postMessage({ action: Actions.CaptureTextureFrames, count: textures.length, chunkCount: textureChunks,
+          textures: textures.map(t => t.id), mipLevels: textures.map(t => t.mipLevel), captureId });
+      }
+      this._pumpReadbacks();
+    }
+
+    // mapAsync already waits for GPU work. Limit concurrent mapped copies and
+    // base64 transfers, including the time spent yielding between chunks.
+    _pumpReadbacks() {
+      this._activeReads ??= 0;
+      while (this._readbacks.length && this._activeReads < 2) {
+        this._activeReads++;
+        this._readCapture(this._readbacks.shift()).finally(() => {
+          this._activeReads--;
+          this._pendingMapFinished();
+          this._updateStatusMessage();
+          this._pumpReadbacks();
+        });
       }
     }
 
-    _sendCaptureTextureBuffers(buffers) {
-      const textures = [];
-      for (const textureBuffer of buffers) {
-        textures.push(textureBuffer.id);
-      }
-
-      let totalChunks = 0;
-      for (const textureBuffer of buffers) {
-        const size = textureBuffer.tempBuffer.size;
-        const numChunks = Math.ceil(size / maxDataChunkSize);
-        totalChunks += numChunks;
-      }
-
-      this._postMessage({
-        "action": Actions.CaptureTextureFrames,
-        "chunkCount": totalChunks,
-        "count": buffers.length,
-        textures });
-
-      for (const textureBuffer of buffers) {
-        const { id, tempBuffer, passId, mipLevel, format, width, height, depthOrArrayLayers } = textureBuffer;
-
-        this._mappedTextureBufferCount++;
-        const self = this;
-        let finished = false;
-        const finish = () => {
-          if (!finished) {
-            finished = true;
-            self._pendingMapFinished();
-          }
-        };
-        tempBuffer.mapAsync(GPUMapMode.READ).then(() => {
-          self._mappedTextureBufferCount--;
-          self._updateStatusMessage();
-          let owned;
-          self.disableRecording();
-          try {
-            const mapped = new Uint8Array(tempBuffer.getMappedRange());
-            // Own the data so the temp buffer can be destroyed before the chunks are
-            // encoded. The stencil conversion already writes into a fresh array, so it
-            // needs no further copy; everything else takes exactly one copy out of the
-            // mapped range.
-            owned = format === "stencil8"
-              ? self._stencilBufferToFloatData(mapped, width, height, depthOrArrayLayers)
-              : mapped.slice();
-            tempBuffer.destroy();
-          } finally {
-            self.enableRecording();
-          }
-          // Encoding and posting the chunks makes no WebGPU calls, so it runs with
-          // recording enabled, one chunk per task (see _postPayload).
-          self._sendTextureData(id, passId, owned, mipLevel, finish);
-        }).catch((e) => {
-          console.error(e);
-          finish();
+    async _readCapture(item) {
+      const { tempBuffer, captureId, ranges, id, passId, mipLevel, count, chunkCount } = item;
+      let released = false;
+      try {
+        if (!this._messagesWanted) return;
+        let mapped;
+        this.disableRecording();
+        try { mapped = tempBuffer.mapAsync(GPUMapMode.READ); }
+        finally { this.enableRecording(); }
+        await mapped;
+        let bytes;
+        this.disableRecording();
+        try {
+          const data = new Uint8Array(tempBuffer.getMappedRange());
+          bytes = item.format === "stencil8" ?
+            this._stencilBufferToFloatData(data, item.width, item.height, item.depthOrArrayLayers) : data.slice();
+          tempBuffer.destroy();
+          released = true;
+        } finally {
+          this.enableRecording();
+        }
+        await new Promise(done => {
+          if (ranges) this._sendBufferPool(bytes, ranges, done, captureId);
+          else this._sendTextureData(id, passId, bytes, mipLevel, done, captureId);
         });
+      } catch (error) {
+        console.warn("[WebGPU Inspector] Readback failed", error);
+        this._postMessage({ action: Actions.CaptureReadFailed, captureId, id, mipLevel, count, chunkCount });
+      } finally {
+        if (ranges) this._mappedBufferCount--;
+        else this._mappedTextureBufferCount--;
+        if (!released) {
+          this.disableRecording();
+          try { tempBuffer.destroy(); } finally { this.enableRecording(); }
+        }
       }
-      this._updateStatusMessage();
     }
 
     _stencilBufferToFloatData(data, width, height, depthOrArrayLayers) {
@@ -4022,9 +3753,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       return dst;
     }
 
-    _sendTextureData(id, passId, data, mipLevel, done) {
+    _sendTextureData(id, passId, data, mipLevel, done, captureId) {
       this._postPayload({
-        "action": Actions.CaptureTextureData,
+        action: Actions.CaptureTextureData, captureId,
         id,
         passId,
         mipLevel
@@ -4067,18 +3798,24 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
 
       const numChunks = Math.ceil(size / maxDataChunkSize);
-      if (!_hasExtension || numChunks === 0) {
+      if (!_hasExtension || !this._panelConnected || numChunks === 0) {
         done?.();
         return;
       }
 
       let index = 0;
       const sendNext = () => {
+        if (!this._panelConnected) {
+          done?.();
+          return;
+        }
         try {
           const offset = index * maxDataChunkSize;
           const chunkSize = Math.min(maxDataChunkSize, size - offset);
-          this._postPayloadChunk({ ...fields, offset, size, index, count: numChunks },
-            data.subarray(offset, offset + chunkSize));
+          const message = { ...fields, offset, size, index, count: numChunks };
+          // A pool's range table is shared by every chunk. Send it only once.
+          if (index > 0 && message.ranges) delete message.ranges;
+          this._postPayloadChunk(message, data.subarray(offset, offset + chunkSize));
         } catch (e) {
           console.error(e);
         }
@@ -4088,7 +3825,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
           done?.();
         }
       };
-      sendNext();
+      this._queueTask(sendNext);
     }
 
     _getTextureUtils(device) {
@@ -4107,9 +3844,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // `originalSize` (optional, > 0 only when the buffer was truncated to the
     // capture cap) is the buffer's true byte length, recorded so the export can
     // mark the payload truncated.
-    _sendBufferData(commandId, entryIndex, data, originalSize, done) {
+    _sendBufferData(commandId, entryIndex, data, originalSize, done, captureId) {
       this._postPayload({
-        "action": Actions.CaptureBufferData,
+        action: Actions.CaptureBufferData, captureId,
         commandId,
         entryIndex,
         originalSize: originalSize || 0
@@ -4119,78 +3856,36 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // Send a submit's pass timings as u64 quads [serial, commandId, start, end], so the
     // receiver matches each timing to its pass by id rather than by position.
     _sendTimestampBuffer(readback) {
-      const self = this;
       const { buffer, passes } = readback;
       buffer.mapAsync(GPUMapMode.READ).then(() => {
-        self.disableRecording();
-        const values = new BigInt64Array(buffer.getMappedRange());
-        const data = new BigInt64Array(passes.length * 4);
-        for (let i = 0; i < passes.length; ++i) {
-          data[i * 4] = BigInt(passes[i].serial);
-          data[i * 4 + 1] = BigInt(passes[i].commandId);
-          data[i * 4 + 2] = values[i * 2];
-          data[i * 4 + 3] = values[i * 2 + 1];
+        this.disableRecording();
+        try {
+          const values = new BigInt64Array(buffer.getMappedRange());
+          for (let start = 0; start < passes.length;) {
+            const captureId = passes[start].captureId;
+            let end = start + 1;
+            while (end < passes.length && passes[end].captureId === captureId) end++;
+            const data = new BigInt64Array((end - start) * 4);
+            for (let i = start; i < end; ++i) {
+              const offset = (i - start) * 4;
+              data[offset] = BigInt(passes[i].serial);
+              data[offset + 1] = BigInt(passes[i].commandId);
+              data[offset + 2] = values[i * 2];
+              data[offset + 3] = values[i * 2 + 1];
+            }
+            this._sendBufferData(-1000, -1000, new Uint8Array(data.buffer), 0, undefined, captureId);
+            start = end;
+          }
+        } finally {
+          this.enableRecording();
         }
-        buffer.destroy();
-        self._sendBufferData(-1000, -1000, new Uint8Array(data.buffer));
-        self.enableRecording();
-        self._pendingMapFinished();
-      }, (error) => {
-        console.error(error);
-        self._pendingMapFinished();
+      }).catch(console.error).finally(() => {
+        this.disableRecording();
+        try { buffer.destroy(); } finally {
+          this.enableRecording();
+          this._pendingMapFinished();
+        }
       });
-    }
-
-    // Buffers associated with a command are recorded and then sent to the inspector server.
-    // The data is sent in chunks since the message pipe can't handle very much data at a time.
-    // Each entry in `buffers` is a pool: { tempBuffer, ranges: [{commandId, entryIndex, offset, size}] }.
-    _sendCapturedBuffers(buffers) {
-      if (buffers.length > 0) {
-        let totalChunks = 0;
-        let totalRanges = 0;
-        for (const pool of buffers) {
-          totalRanges += pool.ranges.length / 5;
-          totalChunks += Math.ceil(pool.tempBuffer.size / maxDataChunkSize);
-        }
-
-        this._postMessage({
-          "action": Actions.CaptureBuffers,
-          "count": totalRanges,
-          "chunkCount": totalChunks });
-      }
-
-      for (const pool of buffers) {
-        const tempBuffer = pool.tempBuffer;
-        const ranges = pool.ranges;
-        const self = this;
-        let finished = false;
-        const finish = () => {
-          if (!finished) {
-            finished = true;
-            self._pendingMapFinished();
-          }
-        };
-        this._mappedBufferCount++;
-        this._updateStatusMessage();
-        tempBuffer.mapAsync(GPUMapMode.READ).then(() => {
-          self._mappedBufferCount--;
-          self._updateStatusMessage();
-          let owned;
-          self.disableRecording();
-          try {
-            // Copy out of the mapped range so we can destroy immediately and don't
-            // pin GPU memory while we're encoding chunks.
-            owned = new Uint8Array(tempBuffer.getMappedRange()).slice();
-            tempBuffer.destroy();
-          } finally {
-            self.enableRecording();
-          }
-          self._sendBufferPool(owned, ranges, finish);
-        }).catch((error) => {
-          console.error(error);
-          finish();
-        });
-      }
     }
 
     // Send one buffer-capture pool as a single CaptureBufferPool payload. `ranges` is
@@ -4198,9 +3893,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // one per captured (command, entry) pair; `offset`/`size` locate its bytes in the
     // pool. Commands that bound the same buffer range in a pass share one pool range,
     // so the bytes are sent once and receivers alias them.
-    _sendBufferPool(bytes, ranges, done) {
+    _sendBufferPool(bytes, ranges, done, captureId) {
       this._postPayload({
-        "action": Actions.CaptureBufferPool,
+        action: Actions.CaptureBufferPool, captureId,
         "poolId": ++this._bufferPoolSerial,
         ranges
       }, bytes, done);
@@ -4208,8 +3903,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
 
     // Builds (and memoizes) the per-bind-group capture plan: which entries reference
     // buffers (with their static offset/size and whether they consume a dynamic offset)
-    // and which reference texture views. Also computes the remap from dynamic-offset
-    // input order (positional in the BGL entries) to binding-number order.
+    // and the index of each dynamic offset in binding-number order.
     _getBindGroupCapturePlan(bindGroup) {
       if (!bindGroup) {
         return null;
@@ -4223,32 +3917,12 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       }
       const bglEntries = desc.layout?.__descriptor?.entries;
 
-      // Dynamic-offset remap: callers pass dynamic offsets in positional BGL-entry order,
-      // but the original code reordered them by binding number before consuming positionally
-      // against bindGroupDesc.entries. Preserve that behavior by building a fixed remap.
-      let dynOffsetRemap = null;
-      if (bglEntries) {
-        const dynEntries = []; // [{binding, srcIndex}]
-        let srcIndex = 0;
-        for (let i = 0; i < bglEntries.length; i++) {
-          if (bglEntries[i].buffer?.hasDynamicOffset) {
-            dynEntries.push({ binding: parseInt(bglEntries[i].binding), srcIndex: srcIndex++ });
-          }
-        }
-        if (dynEntries.length > 0) {
-          dynEntries.sort((a, b) => a.binding - b.binding);
-          dynOffsetRemap = new Uint32Array(dynEntries.length);
-          for (let i = 0; i < dynEntries.length; i++) {
-            dynOffsetRemap[i] = dynEntries[i].srcIndex;
-          }
-        }
-      }
+      const indices = dynamicBindingIndices(bglEntries);
 
       const bufferEntries = [];
       const textureViewEntries = [];
       for (const entryIndex in desc.entries) {
         const entry = desc.entries[entryIndex];
-        const layoutEntry = bglEntries ? bglEntries[entryIndex] : undefined;
         const buffer = entry?.resource?.buffer;
         if (buffer) {
           const baseOffset = entry.resource.offset ?? 0;
@@ -4257,15 +3931,15 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
             entryIndex,
             buffer,
             baseOffset,
-            size: alignTo(origSize, 4),
-            hasDynamicOffset: layoutEntry?.buffer?.hasDynamicOffset ?? false,
+            size: origSize,
+            dynamicIndex: indices.get(Number(entry.binding)),
           });
         } else if (entry?.resource instanceof GPUTextureView) {
           textureViewEntries.push(entry.resource);
         }
       }
 
-      const plan = { bufferEntries, textureViewEntries, dynOffsetRemap };
+      const plan = { bufferEntries, textureViewEntries };
       bindGroup.__capturePlan = plan;
       return plan;
     }
@@ -4281,8 +3955,9 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       if (scope.passType && passObject?.__passType && scope.passType !== passObject.__passType) {
         return false;
       }
-      if (scope.passLabelRegex && !scope.passLabelRegex.test(passObject?.__passLabel || "")) {
-        return false;
+      if (scope.passLabelRegex) {
+        scope.passLabelRegex.lastIndex = 0;
+        return scope.passLabelRegex.test(passObject?.__passLabel || "");
       }
       return true;
     }
@@ -4304,7 +3979,13 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         originalSize = size;
         capturedSize = cap;
       }
-      if (capturedSize <= 0) {
+      const alignedSize = copyRangeSize(buffer, offset, capturedSize);
+      if (alignedSize < capturedSize) {
+        originalSize = size;
+        capturedSize = alignedSize;
+        this._skippedReadbacks++;
+      }
+      if (capturedSize <= 0 || !(buffer.usage & GPUBufferUsage.COPY_SRC)) {
         return;
       }
       // Copies are encoded when the pass ends, so every capture of the same buffer
@@ -4323,7 +4004,8 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
       const key = `${offset}:${capturedSize}`;
       let entry = bufferRanges.get(key);
       if (!entry) {
-        entry = { buffer, offset, size: capturedSize, refs: [] };
+        if (!this._reserveCaptureBytes(alignedSize)) return;
+        entry = { buffer, offset, size: capturedSize, alignedSize, refs: [] };
         bufferRanges.set(key, entry);
         if (!passObject.__captureBuffers) {
           passObject.__captureBuffers = [];
@@ -4354,7 +4036,6 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
         if (info.buffer.__destroyed) {
           continue;
         }
-        info.alignedSize = (info.size + 3) & ~3;
         plan.push(info);
       }
 
@@ -4412,7 +4093,7 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
             cur += p.alignedSize;
           }
 
-          this._captureTempBuffers.push({ tempBuffer: poolBuffer, ranges });
+          this._captureWork(commandEncoder).buffers.push({ tempBuffer: poolBuffer, ranges });
           poolStart = poolEnd;
         }
       } finally {
@@ -4433,147 +4114,72 @@ const TEXTURE_USAGE_TRANSIENT_ATTACHMENT = 0x20;
     // Copy the texture to a buffer so we can send it to the inspector server.
     // The texture data is copied to a buffer now, then after the frame has finished
     // the buffer data is sent to the inspector server.
-    _captureTextureBuffer(device, commandEncoder, texture, passId, mipLevel) {
-      // can't capture canvas texture
-      if (!device) {
-        return;
-      }
+    _captureTextureBuffer(device, commandEncoder, texture, passId, mipLevel, requestedCaptureId) {
+      const unavailable = () => {
+        if (commandEncoder) this._skippedReadbacks++;
+        else this._postMessage({ action: Actions.CaptureReadFailed, captureId: requestedCaptureId,
+          id: texture?.__id, mipLevel, count: 0, chunkCount: 0 });
+      };
+      if (!device || !texture || texture.__destroyed ||
+          texture.usage & TEXTURE_USAGE_TRANSIENT_ATTACHMENT) return unavailable();
 
-      const doSubmit = !commandEncoder;
-      commandEncoder ??= device.createCommandEncoder();
-
-      mipLevel ??= 0;
+      mipLevel = Math.max(0, Math.min(mipLevel ?? 0, texture.mipLevelCount - 1));
       passId ??= -1;
-
-      mipLevel = Math.max(Math.min(mipLevel, (texture?.mipLevelCount ?? 1) - 1), 0);
-
       const id = texture.__id;
-      let format = texture.format;
-      let formatInfo = format ? TextureFormatInfo[format] : undefined;
-      let copyMipLevel = mipLevel;
-      if (!formatInfo) { // GPUExternalTexture?
-        return;
-      }
+      const info = TextureFormatInfo[texture.format];
+      if (!info) return unavailable();
+      const depth = info.isDepthStencil && info.hasDepth;
+      const stencil = info.isDepthStencil && !info.hasDepth && info.hasStencil;
+      const multisampled = texture.sampleCount > 1;
+      if (depth && !(texture.usage & GPUTextureUsage.TEXTURE_BINDING)) return unavailable();
+      if (multisampled && !depth && !TextureUtils.canResolve(texture)) return unavailable();
+      if (!multisampled && !depth && !(texture.usage & GPUTextureUsage.COPY_SRC)) return unavailable();
+      const format = depth ? "r32float" : stencil ? "stencil8" : texture.format;
+      const { blockWidth, blockHeight, bytesPerBlock } = TextureFormatInfo[format];
+      const width = Math.ceil(Math.max(1, texture.width >> mipLevel) / blockWidth) * blockWidth;
+      const height = Math.ceil(Math.max(1, texture.height >> mipLevel) / blockHeight) * blockHeight;
+      const depthOrArrayLayers = texture.dimension === "3d" ?
+        Math.max(1, texture.depthOrArrayLayers >> mipLevel) : texture.depthOrArrayLayers;
+      const bytesPerRow = Math.ceil(width / blockWidth * bytesPerBlock / 256) * 256;
+      const rowsPerImage = height / blockHeight;
+      const size = bytesPerRow * rowsPerImage * depthOrArrayLayers;
+      const payloadSize = stencil ? Math.ceil(width * 4 / 256) * 256 * height * depthOrArrayLayers : size;
+      const key = id + "|" + passId + "|" + mipLevel;
+      if (!size || commandEncoder?.__captureWork?.keys.has(key)) return;
+      // Explicit Inspect requests should still work after a capped capture.
+      if (size > device.limits.maxBufferSize || (commandEncoder &&
+          this._captureMaxTextureSize >= 0 && payloadSize > this._captureMaxTextureSize)) return unavailable();
+      if (commandEncoder && !this._reserveCaptureBytes(payloadSize)) return;
 
-      // Transient attachments have no memory backing to copy from.
-      if (texture.usage & TEXTURE_USAGE_TRANSIENT_ATTACHMENT) {
-        return;
-      }
-
-      const captureKey = `${id}|${passId}|${mipLevel}`;
-      if (this._captureTextureKeys.has(captureKey)) {
-        return;
-      }
-      const sourceTexture = texture;
-
-      if (formatInfo.isDepthStencil && formatInfo.hasDepth) {
-        this.disableRecording();
-        try {
-          const textureUtils = this._getTextureUtils(device);
-          // depth24plus texture's can't be copied to a buffer,
-          // https://github.com/gpuweb/gpuweb/issues/652,
-          // convert it to a float texture.
-          texture = textureUtils.copyDepthTexture(texture, "r32float", commandEncoder, mipLevel);
-        } catch (e) {
-          this.enableRecording();
-          console.log(e);
-          return;
-       }
-        this.enableRecording();
-        format = texture.format;
-        formatInfo = format ? TextureFormatInfo[format] : undefined;
-        texture.__id = id;
-        copyMipLevel = 0;
-        this._toDestroy.push(texture); // Destroy the temp texture at the end of the frame
-      } else if (formatInfo.isDepthStencil && formatInfo.hasStencil) {
-        // Capture the stencil aspect as stencil8. The format string must also be
-        // updated so the mapped-buffer handler knows to convert the stencil bytes
-        // to float data (see _stencilBufferToFloatData).
-        format = "stencil8";
-        formatInfo = TextureFormatInfo["stencil8"];
-      } else if (texture.sampleCount > 1) {
-        this.disableRecording();
-        try {
-          const textureUtils = this._getTextureUtils(device);
-          texture = textureUtils.copyMultisampledTexture(texture);
-          texture.__id = id;
-          this._toDestroy.push(texture); // Destroy the temp texture at the end of the frame
-        } catch (e) {
-          this.enableRecording();
-          console.log(e);
-          return;
-        }
-        this.enableRecording();
-      }
-
-      const width = (texture.width >> copyMipLevel) || 1;
-      const height = (texture.height >> copyMipLevel) || 1;
-      const depthOrArrayLayers = texture.depthOrArrayLayers || 1;
-      const texelByteSize = formatInfo.bytesPerBlock;
-      const bytesPerRow = (width * texelByteSize + 255) & ~0xff;
-      const rowsPerImage = height;
-      let bufferSize = bytesPerRow * rowsPerImage * depthOrArrayLayers;
-      if (!bufferSize || width < formatInfo.blockWidth || height < formatInfo.blockHeight) {
-        return;
-      }
-      // Texture size cap: skip capturing pixels for textures larger than the cap
-      // to keep captures light (the texture's descriptor is still recorded). The
-      // devtools-panel path leaves this uncapped so the texture viewer works.
-      if (this._captureMaxTextureSize >= 0 && bufferSize > this._captureMaxTextureSize) {
-        return;
-      }
-      const copySize = { width, height, depthOrArrayLayers };
-
-      const maxBufferSize = device.limits.maxBufferSize;
-      if (bufferSize > maxBufferSize) {
-        // Limit layers to fit within the max buffer size
-        const maxLayers = Math.max(1, Math.floor(maxBufferSize / (bytesPerRow * rowsPerImage)));
-        copySize.depthOrArrayLayers = Math.min(depthOrArrayLayers, maxLayers);
-        bufferSize = bytesPerRow * rowsPerImage * copySize.depthOrArrayLayers;
-        // If a single layer still exceeds the limit, limit the height
-        if (bufferSize > maxBufferSize) {
-          const blockHeight = formatInfo.blockHeight || 1;
-          const maxRows = Math.max(blockHeight, Math.floor(maxBufferSize / bytesPerRow) & ~(blockHeight - 1));
-          copySize.height = Math.min(height, maxRows);
-          copySize.depthOrArrayLayers = 1;
-          bufferSize = bytesPerRow * copySize.height;
-        }
-      }
-
-      let tempBuffer = null;
+      this.disableRecording();
       try {
-        this.disableRecording();
-
-        tempBuffer = device.createBuffer({
-          size: bufferSize,
-          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-        });
-
-        const aspect = formatInfo.hasStencil ? "stencil-only" : "all";
-
-        commandEncoder.copyTextureToBuffer(
-          { texture, aspect, mipLevel: copyMipLevel },
-          { buffer: tempBuffer, bytesPerRow, rowsPerImage: copySize.height },
-          copySize
-        );
-
-      } catch (e) {
-        console.log(e);
-      }
-
-      if (doSubmit) {
-        device.queue.submit([commandEncoder.finish()]);
-      }
-
-      this.enableRecording();
-
-      if (tempBuffer) {
-        this._captureTexturedBuffers.push({ id, tempBuffer, width: copySize.width, height: copySize.height, depthOrArrayLayers: copySize.depthOrArrayLayers, format, passId, mipLevel });
-        this._captureTextureKeys.add(captureKey);
-        if (this._captureFrameRequest) {
-          this._markTextureCaptured(sourceTexture, mipLevel);
+        const encoder = commandEncoder ?? device.createCommandEncoder();
+        const work = this._captureWork(encoder);
+        if (!commandEncoder) work.captureId = requestedCaptureId;
+        const source = texture;
+        if (depth) {
+          texture = this._getTextureUtils(device).copyDepthTexture(texture, format, encoder, mipLevel);
+        } else if (multisampled) {
+          texture = this._getTextureUtils(device).copyMultisampledTexture(texture, encoder);
         }
-        this._updateStatusMessage();
+        if (texture !== source) work.temporary.push(texture);
+        const tempBuffer = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        encoder.copyTextureToBuffer(
+          { texture, aspect: stencil ? "stencil-only" : "all", mipLevel: texture === source ? mipLevel : 0 },
+          { buffer: tempBuffer, bytesPerRow, rowsPerImage }, { width, height, depthOrArrayLayers });
+        work.textures.push({ id, tempBuffer, width, height, depthOrArrayLayers, format, passId, mipLevel, payloadSize });
+        work.keys.add(key);
+        if (!commandEncoder) {
+          device.queue.submit([encoder.finish()]);
+          this._submitCaptureWork(work);
+        } else {
+          this._markTextureCaptured(source, mipLevel, encoder);
+        }
+      } catch (error) {
+        unavailable();
+        console.warn("[WebGPU Inspector] Texture copy failed", error);
+      } finally {
+        this.enableRecording();
       }
     }
 

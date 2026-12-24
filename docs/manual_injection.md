@@ -90,6 +90,8 @@ loadable via DevTools "Load Capture" and the plugin's `load_capture_file` tool, 
 accept the older NDJSON and single-object `.json` captures. To serialize it yourself, use
 `encodeCaptureBinaryParts({ metadata, payloads })` from `src/utils/capture_binary.js`.
 
+To limit buffer and texture readbacks, pass a byte budget such as `webgpuInspector.beginFrameCapture({ maxCaptureSize: 64 * 1024 * 1024 })`. The budget applies to that call. Omitting it or passing `-1` allows unlimited total readback bytes. Passing `0` skips buffer and texture readbacks. The individual resource limits still apply.
+
 After `saveCaptureData()` resolves, captured commands are cleared. You can call `beginFrameCapture()`
 / `endFrameCapture()` again to record more frames and `saveCaptureData()` again to produce another
 file. Object descriptors that were created earlier remain in the store so they continue to be
@@ -180,6 +182,7 @@ interface CaptureStream {
 interface WebGPUInspector {
   initialize(): void;
   beginFrameCapture(options?: {
+    maxCaptureSize?: number;
     maxBufferSize?: number;
     maxTextureSize?: number;
     passLabel?: string | RegExp;
