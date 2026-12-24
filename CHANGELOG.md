@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.9.0
 
 * Added a bandwidth model of the frame: the bytes each render pass loads and stores (pixels x bytes per pixel of the format x samples, color and depth-stencil apart, plus resolves) and the bytes texture copies move, with frame totals in bytes and in full-screen equivalents of the canvas, and a count of full-screen passes. The Render Graph report shows it, and the plugin's get_render_graph returns it per pass and per frame; compare_captures reports its change.
 * The render graph's mergeable-passes rule now also finds passes whose attachments are a subset of the other's, and looks past passes in between that can be moved out of the way. It names the passes that would have to move and the bytes saved.
@@ -16,9 +16,6 @@
 * Fixed the plugin's analyze_performance leaving the depth-stencil attachment out of a pass's bytes per pixel, and listing passes in recorded order rather than the order the GPU runs them.
 * Fixed captures loaded from a file losing the order command buffers were submitted in, so the render graph showed their passes in recorded order.
 * Fixed the status display's frame-time graph being stretched over the whole page on pages whose styles size every canvas, such as Unity's web player. The status display is no longer affected by the page's styles.
-
-## v1.9.0
-
 * Fixed captured GPU pass timings being shifted or missing, including captures with several queue submits.
 * Fixed saving a capture before its GPU timestamp readbacks finish, leaving passes untimed on a busy GPU.
 * Fixed passes with their own timestampWrites missing GPU timings in a capture. The page's timestamp writes are preserved.
